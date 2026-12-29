@@ -35,6 +35,9 @@ jobs:
         run: |
           choco install mingw nsis -y --no-progress
           'C:\ProgramData\mingw64\bin' | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $nsis = @('C:\Program Files (x86)\NSIS','C:\Program Files\NSIS') | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'makensis.exe') } | Select-Object -First 1
+          if (-not $nsis) { throw '未找到 makensis.exe（NSIS 安装失败）' }
+          $nsis | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - name: 安装前端依赖
         shell: pwsh
