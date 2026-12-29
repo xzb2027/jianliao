@@ -1,0 +1,8 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.jianlian" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- 冷启动阶段先铺主题底色（浅色护眼米黄 / 深色暗黑），页面样式接管前不露白底 -->
+        <item name="android:windowBackground">@color/launch_bg</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/launch_bg</item>
+    </style>
+</resources>

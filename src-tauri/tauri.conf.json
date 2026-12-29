@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "简聊",
+  "version": "2027.1.1",
+  "identifier": "com.jianlian.chat",
+  "build": { "frontendDist": "../src" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "label": "main",
+      "title": "简聊 · AI 对话助手",
+      "width": 1180,
+      "height": 780,
+      "minWidth": 640,
+      "minHeight": 420,
+      "resizable": true,
+      "fullscreen": false,
+      "visible": false,
+      "backgroundColor": "#f6f2e7"
+    }],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:*"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "nsis",
+    "icon": ["icons/icon.ico"],
+    "android": {
+      "versionCode": 2027001201
+    }
+  }
+}

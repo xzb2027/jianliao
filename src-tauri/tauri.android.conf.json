@@ -1,0 +1,15 @@
+{
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "简聊 · AI 对话助手",
+      "width": 1180,
+      "height": 780,
+      "minWidth": 640,
+      "minHeight": 420,
+      "resizable": true,
+      "fullscreen": false,
+      "visible": true
+    }]
+  }
+}

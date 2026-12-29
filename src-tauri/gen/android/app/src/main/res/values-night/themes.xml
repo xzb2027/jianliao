@@ -1,0 +1,8 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.jianlian" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- 深色系统：启动窗口 / 启动屏与「深邃暗黑」主题背景一致，避免白屏闪动 -->
+        <item name="android:windowBackground">@color/launch_bg</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/launch_bg</item>
+    </style>
+</resources>

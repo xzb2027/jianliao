@@ -1,0 +1,9 @@
+/src/main/**/generated
+/src/main/jniLibs/**/*.so
+/src/main/assets/tauri.conf.json
+/tauri.build.gradle.kts
+/proguard-tauri.pro
+/tauri.properties
+
+# 版本号与安卓构建参数需随仓库（build.ps1 的版本一致性校验会读取本文件）
+!/tauri.properties

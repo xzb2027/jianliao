@@ -1,0 +1,48 @@
+[package]
+name = "jianlian"
+version = "2027.1.1"
+description = "简聊 轻量级 AI 对话助手"
+authors = [""]
+edition = "2021"
+
+[workspace]
+members = [".", "crates/core", "crates/cli"]
+resolver = "2"
+
+# lib 供桌面 main 与 Tauri 移动端(Android/iOS)共用；staticlib 供移动端链接
+[lib]
+name = "jianlian_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# 共享核心：配置解析 / 请求构造 / SSE / DPAPI 密钥 / 流式客户端（桌面端与 CLI 共用，不依赖 Tauri）
+jianlian-core = { path = "crates/core" }
+tauri = { version = "2", features = [] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+# 后端流式代理：绕过浏览器/WebView 的 CORS 限制，请求由 Rust 侧发出
+# 用 rustls + 内置根证书(webpki-roots)：不依赖平台证书库，Android 无需 JNI 初始化 platform verifier。
+# 关键修复：reqwest 0.13 的 `rustls` feature 依赖 rustls-platform-verifier，在 Android 上未初始化会导致
+# 所有 HTTPS 证书验证失败（桌面 Windows 却正常）——这正是"安卓版无法与 API 对话"的根因。
+# 固定到 0.12 + rustls-tls-webpki-roots（内置 Mozilla 根证书），跨平台一致、免平台初始化。
+reqwest = { version = "=0.12.15", default-features = false, features = ["stream", "rustls-tls-webpki-roots", "charset", "http2"] }
+futures-util = "0.3"
+tokio-util = "0.7"
+# 外链打开：Windows 继续用 ShellExecuteW，Android 用该插件的系统 Intent 实现
+tauri-plugin-opener = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+] }
+winreg = "0.52"
+
+[features]
+default = []

@@ -1,0 +1,15 @@
+{
+  "name": "jianlian",
+  "version": "2027.1.1",
+  "private": true,
+  "type": "module",
+  "description": "简聊 通用 AI 助手客户端",
+  "scripts": {
+    "build": "node frontend/build.mjs",
+    "build:check": "node frontend/build.mjs && echo OK",
+    "dev": "cargo run --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  }
+}

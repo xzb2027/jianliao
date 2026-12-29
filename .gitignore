@@ -1,0 +1,40 @@
+# ---- 构建产物（不入库）----
+.build/
+dist/
+release/
+node_modules/
+target/
+_build/
+**/bin/
+**/obj/
+*.pdb
+*.obj
+*.ilk
+*.log
+
+# ---- 原生桥产物（由 native 源码编译生成）----
+artifacts/*.dll
+artifacts/*.obj
+
+# ---- Tauri 生成的安卓工程产物 ----
+src-tauri/gen/android/tauri.settings.gradle
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/android/app/src/main/assets/
+
+# ---- 签名与凭据（绝不入库）----
+*.jks
+*.keystore
+*.p12
+*.pfx
+key.properties
+*.bak
+
+# ---- 编辑器 / 系统 ----
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+[package]
+name = "jianlian-cli"
+version = "2027.1.1"
+description = "简聊 CLI —— 与桌面端共用模型、配置与 DPAPI 密钥"
+edition = "2021"
+
+[[bin]]
+name = "jianlian-cli"
+path = "src/main.rs"
+
+[dependencies]
+jianlian-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "signal"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rpassword = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+] }
