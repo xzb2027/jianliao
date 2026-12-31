@@ -57,19 +57,29 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
+      - name: 整理发布资产
+        shell: pwsh
+        run: |
+          $setup = "dist/简聊_v$($env:VER)_安装包.exe"
+          $zip = "dist/简聊_v$($env:VER)_绿色版.zip"
+          if (-not (Test-Path -LiteralPath $setup)) { throw '安装包缺失' }
+          if (-not (Test-Path -LiteralPath $zip)) { throw '绿色版压缩包缺失' }
+          Copy-Item -LiteralPath $setup -Destination "dist/Jianliao_v$($env:VER)_Setup.exe" -Force
+          Copy-Item -LiteralPath $zip -Destination "dist/Jianliao_v$($env:VER)_Portable.zip" -Force
+
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: jianliao-windows
           path: |
-            dist/*.zip
-            dist/*安装包.exe
+            dist/Jianliao_v*_Portable.zip
+            dist/Jianliao_v*_Setup.exe
 
       - name: 发布 Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.zip
-            dist/*安装包.exe
+            dist/Jianliao_v*_Portable.zip
+            dist/Jianliao_v*_Setup.exe
           generate_release_notes: true
