@@ -124,8 +124,9 @@
       customModels: {},       // { [customId]: { name } }，名称与顺序，其余字段在 providers 里
       role: 'general',
       customPrompt: '',
-      thinking: false,       // 输入框思考开关：当前对话是否用推理
-      thinkingEnabled: false,// 设置里的总开关：是否启用思考功能（决定输入框开关是否显示）
+      thinkingMode: 'auto',   // 思考模式：auto（自动）/ on（开启）/ off（关闭）
+      thinking: false,       // 旧版字段：仅用于兼容 CLI，读取时由 thinkingMode 派生
+      thinkingEnabled: true, // 旧版字段：仅用于兼容 CLI，不再作为界面总开关
       theme: 'follow',
       followSystem: true,
       fontFamily: '',        // 界面字体（字体家族名）；空=系统默认
@@ -144,11 +145,12 @@
     abortController: null,
     trimNotified: false,   // 历史被截断时只提示一次
     estRatio: 1,           // 估算系数：拿服务商的真实 usage 反推，慢慢校准"字数→token"的比例
-    lastPromptTokens: 0,   // 上一次请求的真实输入用量，作为输入区预估的基线
+    promptBaselines: {},   // 各会话最近一次请求的真实输入用量（按会话 id 存，切换会话不串）
     followBottom: true,    // 对话区是否跟随最新消息（用户上翻查看历史时为 false）
     compacting: false,     // 正在把较早消息压缩成摘要
     searchQuery: '',       // 侧栏会话搜索关键词
     pendingAttachments: [], // 输入框待发送的图片/文本附件
+    attachEpoch: 0,        // 附件处理代次：切换/新建会话时递增，使尚未完成的解析结果作废
     processingAttachments: 0, // 正在读取/压缩附件的数量（>0 时禁止发送）
     visibleCount: RENDER_PAGE_MSGS, // 当前会话在对话区显示最近多少条消息；Infinity=全部
     keyReady: false,       // 当前服务商是否已存有非空密钥（决定空会话的引导语）
@@ -248,6 +250,8 @@
     if (typeof m.content !== 'string') return null;
     const msg = { role: m.role, content: m.content };
     if (typeof m.thinking === 'string' && m.thinking) msg.thinking = m.thinking;
+    const thinkSec = Number(m.thinkingSeconds);
+    if (Number.isFinite(thinkSec) && thinkSec > 0) msg.thinkingSeconds = Math.min(86400, Math.round(thinkSec));
     const atts = sanitizeAttachments(m.attachments);
     if (atts.length) msg.attachments = atts;
     // 用量 / 服务商 / 中断标记：决定这条回复的 token 统计和「继续」入口。
@@ -349,8 +353,16 @@
       return v.trim() === 'undefined' ? '' : v;
     };
     state.cfg.customPrompt = cleanCfgText(c.customPrompt);
-    state.cfg.thinkingEnabled = c.thinkingEnabled === true;
-    state.cfg.thinking = c.thinking === true && state.cfg.thinkingEnabled;
+    // 思考模式迁移：新配置用 thinkingMode；旧配置按旧总开关和开关状态折算
+    if (c.thinkingMode === 'auto' || c.thinkingMode === 'on' || c.thinkingMode === 'off') {
+      state.cfg.thinkingMode = c.thinkingMode;
+    } else if (c.thinkingEnabled === true) {
+      state.cfg.thinkingMode = c.thinking === true ? 'on' : 'off';
+    } else {
+      state.cfg.thinkingMode = 'auto';
+    }
+    state.cfg.thinking = state.cfg.thinkingMode === 'on';
+    state.cfg.thinkingEnabled = state.cfg.thinkingMode !== 'off';
     state.cfg.theme = (THEME_NAMES[c.theme] || c.theme === 'follow') ? c.theme : 'follow';
     state.cfg.followSystem = typeof c.followSystem === 'boolean' ? c.followSystem : true;
     state.cfg.fontFamily = typeof c.fontFamily === 'string' ? c.fontFamily : '';
@@ -397,7 +409,7 @@
   // 首屏先同步读 localStorage 立即渲染；随后异步读 config.json 覆盖并回写缓存；
   // 若 config.json 尚不存在（首次运行/从旧版升级），把当前 localStorage 配置迁移写入一次。
   let cfgHydrated = false;
-  async function hydrateConfigFromStore() {
+  async function hydrateConfigFromStore(token) {
     if (!isTauri()) return false;
     let saved = null;
     let loaded = true;
@@ -406,10 +418,13 @@
     } catch (e) {
       loaded = false; // 读取失败：保留 localStorage 缓存，不覆盖用户配置
     }
+    // 启动等待已超时：init 已经按缓存继续初始化（甚至用户可能已改设置），这份迟到的磁盘配置不再覆盖
+    if (token && token.cancelled) return false;
     const hasSaved = loaded && saved && typeof saved === 'object' && !Array.isArray(saved);
     if (hasSaved) applyConfigObject(saved);
     // 旧版明文 Key 先迁入系统凭据库，再由下面把清理后的 state.cfg 写回磁盘
     await migrateLegacyKeys();
+    if (token && token.cancelled) return false;
     saveJSON(CFG_KEY, state.cfg);
     if (loaded) {
       try {
@@ -456,6 +471,7 @@
     if (!s) return;
     delete s.contextSummary;
     delete s.contextSummaryCount;
+    if (s.id) delete state.promptBaselines[s.id];
   }
   function loadSessions() {
     state.sessions = normalizeSessionArray(loadJSON(SESS_KEY, []), true);
@@ -473,8 +489,39 @@
   let sessionsSaved = new Map();
   let sessionsSaveChain = Promise.resolve();
   let sessionsSaveWarned = false;
-  async function hydrateSessionsFromStore() {
+  let sessionMutationSeq = 0; // 用户对会话做过改动的序号，用来判断启动读盘超时后是否要保留内存里的新改动
+  let bootDone = false;       // 首屏是否已经完成（晚到的读盘结果需要据此补刷新界面）
+
+  // 首屏超时后才拿到的磁盘会话：用户已经操作过（或正在生成）时不能直接整体覆盖内存，
+  // 只把磁盘里缺失的旧会话补进列表，同时把内存里的新会话补写回磁盘，谁也不丢。
+  function mergeLateDiskSessions(diskList) {
+    sessionsSaved = new Map();
+    diskList.forEach((s) => {
+      if (!s || !s.id) return;
+      try { sessionsSaved.set(String(s.id), JSON.stringify(s)); } catch (e) {}
+    });
+    const have = new Set(state.sessions.map((s) => s && s.id));
+    diskList.forEach((s) => { if (s && s.id && !have.has(s.id)) state.sessions.push(s); });
+    sortSessionsByActivity();
+    if (!state.currentId || !state.sessions.some((s) => s.id === state.currentId)) {
+      state.currentId = state.sessions[0]?.id || null;
+    }
+    // 把内存里磁盘没有/较新的会话写回磁盘，写成功后再清理 localStorage 旧缓存
+    saveSessions();
+    sessionsSaveChain = sessionsSaveChain.then(() => {
+      try { localStorage.removeItem(SESS_KEY); } catch (e) {}
+    });
+    if (bootDone) {
+      renderSessions();
+      updateSendBtn();
+    }
+  }
+
+  async function hydrateSessionsFromStore(token) {
     if (!isTauri()) return false;
+    const startSeq = sessionMutationSeq;
+    const isLate = () => !!(token && token.timedOut);
+    const isDirty = () => sessionMutationSeq !== startSeq || state.generating || state.compacting;
     // 新版：会话分片存储（一会话一文件）；Rust 侧在首次加载时把旧 sessions.json 自动拆分迁移
     let chunks = null;
     try {
@@ -484,8 +531,12 @@
     }
     if (Array.isArray(chunks)) {
       sessionsUseDisk = true;
-      sessionsSaved = new Map();
-      let incoming = normalizeSessionArray(chunks, true);
+      const diskList = normalizeSessionArray(chunks, true);
+      if (isLate() && isDirty()) {
+        mergeLateDiskSessions(diskList);
+        return true;
+      }
+      let incoming = diskList;
       // 完全没有磁盘会话时，把旧版 localStorage 缓存搬进分片目录
       const legacy = normalizeSessionArray(loadJSON(SESS_KEY, []), true);
       if (!incoming.length && legacy.length) {
@@ -497,6 +548,7 @@
         }
       }
       state.sessions = incoming;
+      sessionsSaved = new Map();
       state.sessions.forEach((s) => {
         if (!s || !s.id) return;
         try { sessionsSaved.set(String(s.id), JSON.stringify(s)); } catch (e) {}
@@ -506,6 +558,11 @@
         state.currentId = state.sessions[0]?.id || null;
       }
       try { localStorage.removeItem(SESS_KEY); } catch (e) {}
+      if (isLate() && bootDone) {
+        renderSessions();
+        if (!state.generating && !state.compacting) renderChat({ preserveScroll: true });
+        updateSendBtn();
+      }
       return true;
     }
     // 老版本后端（没有 sessions_load_all）：回退到整份 sessions.json 的逻辑
@@ -518,12 +575,22 @@
     }
     sessionsUseDisk = true;
     if (Array.isArray(saved)) {
-      state.sessions = normalizeSessionArray(saved, true);
+      const diskList = normalizeSessionArray(saved, true);
+      if (isLate() && isDirty()) {
+        mergeLateDiskSessions(diskList);
+        return true;
+      }
+      state.sessions = diskList;
       sortSessionsByActivity();
       if (!state.currentId || !state.sessions.some((s) => s.id === state.currentId)) {
         state.currentId = state.sessions[0]?.id || null;
       }
       try { localStorage.removeItem(SESS_KEY); } catch (e) {}
+      if (isLate() && bootDone) {
+        renderSessions();
+        if (!state.generating && !state.compacting) renderChat({ preserveScroll: true });
+        updateSendBtn();
+      }
       return true;
     }
     // 首次升级：把旧版 localStorage 会话迁移到磁盘，写入成功后再删旧缓存
@@ -531,12 +598,25 @@
     if (legacyOnly.length) {
       try {
         await tauriInvoke('sessions_save', { value: JSON.parse(JSON.stringify(legacyOnly)) });
-        state.sessions = legacyOnly;
-        sortSessionsByActivity();
-        if (!state.currentId || !state.sessions.some((s) => s.id === state.currentId)) {
-          state.currentId = state.sessions[0]?.id || null;
+        if (isLate() && isDirty()) {
+          // 用户已有新改动：只补写旧缓存里没有的会话，不覆盖当前内存列表
+          const have = new Set(state.sessions.map((s) => s && s.id));
+          legacyOnly.forEach((s) => { if (!have.has(s.id)) state.sessions.push(s); });
+          sortSessionsByActivity();
+          saveSessions();
+        } else {
+          state.sessions = legacyOnly;
+          sortSessionsByActivity();
+          if (!state.currentId || !state.sessions.some((s) => s.id === state.currentId)) {
+            state.currentId = state.sessions[0]?.id || null;
+          }
         }
         try { localStorage.removeItem(SESS_KEY); } catch (e) {}
+        if (isLate() && bootDone) {
+          renderSessions();
+          if (!state.generating && !state.compacting) renderChat({ preserveScroll: true });
+          updateSendBtn();
+        }
       } catch (e) {
         sessionsUseDisk = false;
         toast('旧对话暂时无法迁移到本地磁盘，已继续使用浏览器缓存；请检查磁盘空间或权限', 4200);
@@ -566,6 +646,7 @@
     }
   }
   function saveSessions() {
+    sessionMutationSeq++;
     if (sessionsUseDisk) {
       let snapshot;
       try { snapshot = JSON.parse(JSON.stringify(state.sessions)); }
@@ -676,14 +757,14 @@
       }
     } catch (e) {}
   }
-  function applyTheme(v) {
+  function applyTheme(v, persist) {
     const t = resolvedTheme(v);
     document.documentElement.setAttribute('data-theme', t);
     syncSystemBars(t);
     state.cfg.theme = v;
     state.cfg.followSystem = (v === 'follow');
     savePaint();
-    saveConfig();
+    if (persist !== false) saveConfig();
   }
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
     if (state.cfg.theme === 'follow') {
@@ -790,10 +871,47 @@
     for (const [k, v] of src) pairs.push([String(k), String(v)]);
     return pairs;
   }
+  // Android 新版本用系统 Keystore（AES-GCM）保存 API Key；旧版本/桌面端仍走 Rust 命令
+  function androidKeyBridge() {
+    const b = window.JianlianAndroid;
+    return (b && typeof b.getKey === 'function' && typeof b.saveKey === 'function' && typeof b.deleteKey === 'function') ? b : null;
+  }
   async function keyGet(provider) {
+    const b = androidKeyBridge();
+    if (b) {
+      try {
+        const v = String(b.getKey(provider) || '');
+        if (v.trim()) return v;
+      } catch (e) {}
+      // 兼容升级前的旧 XOR keys.json：读出后转存进 Android Keystore，再删掉旧副本
+      try {
+        const legacy = String(await tauriInvoke('key_get', { provider }) || '');
+        if (legacy.trim()) {
+          try {
+            const r = String(b.saveKey(provider, legacy) || '');
+            if (r.indexOf('OK') === 0) { try { await tauriInvoke('key_delete', { provider }); } catch (e2) {} }
+          } catch (e2) {}
+          return legacy;
+        }
+      } catch (e) {}
+      return '';
+    }
     try { return await tauriInvoke('key_get', { provider }); } catch (e) { return ''; }
   }
   async function keySave(provider, key) {
+    const b = androidKeyBridge();
+    if (b) {
+      try {
+        const r = String(b.saveKey(provider, key) || '');
+        if (r.indexOf('ERR|') === 0) throw new Error(r.slice(4) || '系统密钥库不可用');
+        try { await tauriInvoke('key_delete', { provider }); } catch (e2) {}
+        return true;
+      } catch (e) {
+        const m = (e && e.message) || '未知错误';
+        toast('密钥保存失败：' + (/[\u4e00-\u9fa5]/.test(m) ? m : '系统密钥库不可用，请重试'));
+        return false;
+      }
+    }
     try {
       await tauriInvoke('key_save', { provider, key });
       return true;
@@ -804,7 +922,16 @@
     }
   }
   async function keyDelete(provider) {
-    try { await tauriInvoke('key_delete', { provider }); return true; } catch (e) { return false; }
+    const b = androidKeyBridge();
+    let ok = true;
+    if (b) {
+      try {
+        const r = String(b.deleteKey(provider) || '');
+        if (r.indexOf('ERR|') === 0) ok = false;
+      } catch (e) { ok = false; }
+    }
+    try { await tauriInvoke('key_delete', { provider }); } catch (e) { if (!b) ok = false; }
+    return ok;
   }
   // 重新计算「当前服务商是否已有密钥」：保存设置、切换模型后都要重算，否则空会话的引导语会停留在旧状态
   async function refreshKeyReady() {
@@ -1025,6 +1152,7 @@
   function deleteSessionById(id) {
     if (state.generating && state.currentId === id) abortGenerationForSwitch();
     if (state.currentId === id) clearPendingAttachments();
+    delete state.promptBaselines[id];
     state.sessions = state.sessions.filter((x) => x.id !== id);
     if (state.currentId === id) {
       sortSessionsByActivity();
@@ -1279,6 +1407,9 @@
     syncComposerHeight();
   }
   function clearPendingAttachments() {
+    // 无论当前有没有待发附件都推进代次：附件可能还在异步解析中，切换/新建会话后这些结果必须作废
+    state.attachEpoch = (state.attachEpoch || 0) + 1;
+    state.processingAttachments = 0;
     if (!state.pendingAttachments || !state.pendingAttachments.length) return;
     state.pendingAttachments = [];
     renderAttachPreview();
@@ -1287,10 +1418,14 @@
     const files = Array.from(fileList || []);
     if (!files.length) return;
     if (!ensureAttachCapability(kind)) return;
+    const epoch = state.attachEpoch || 0;
+    const sessionId = state.currentId;
+    const stale = () => epoch !== (state.attachEpoch || 0) || state.currentId !== sessionId;
     state.processingAttachments++;
     updateSendBtn();
     try {
       for (let i = 0; i < files.length; i++) {
+        if (stale()) break;
         const file = files[i];
         if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
           toast('每条消息最多添加 ' + MAX_ATTACHMENTS + ' 个附件', 3000);
@@ -1304,6 +1439,8 @@
           const att = kind === 'image'
             ? await prepareImageAttachment(file, i + 1)
             : await prepareFileAttachment(file);
+          // 解析期间切换/新建了会话：丢弃结果，避免上个会话的附件串到新会话
+          if (stale()) break;
           state.pendingAttachments.push(att);
           if (att.kind === 'text' && att.truncated) {
             const tip = att.docType
@@ -1312,12 +1449,16 @@
             toast(tip, 3400);
           }
         } catch (e) {
+          if (stale()) break;
           toast((file.name || '文件') + '：' + ((e && e.message) || '读取失败'), 3800);
         }
+        if (stale()) break;
         renderAttachPreview();
       }
     } finally {
-      state.processingAttachments = Math.max(0, state.processingAttachments - 1);
+      if (epoch === (state.attachEpoch || 0)) {
+        state.processingAttachments = Math.max(0, state.processingAttachments - 1);
+      }
       updateSendBtn();
       renderAttachPreview();
     }
@@ -1351,7 +1492,12 @@
   }
 
   // ---------- 渲染对话 ----------
-  function mkMsg(role, content, streaming, idx, thinkingText, attachments) {
+  function fmtThinkSeconds(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    return Math.max(1, Math.round(n)) + ' 秒';
+  }
+  function mkMsg(role, content, streaming, idx, thinkingText, attachments, thinkingSeconds) {
     const wrap = document.createElement('div');
     wrap.className = 'msg ' + (role === 'user' ? 'user' : 'ai');
     // 记住消息下标：续写、定位气泡时按这个找（系统提示等杂项元素不会打乱它）
@@ -1412,18 +1558,19 @@
       bubble.appendChild(cur);
     }
     wrap.appendChild(avatar);
-    // AI 消息：历史思考区默认收起，避免长对话被思考过程占满；流式思考时再按需创建并展开
+    // AI 消息：历史思考区默认收起，只显示一行摘要，点开再看过程
     wrap._think = null;
     if (role === 'assistant' && thinkingText) {
       const details = document.createElement('details');
       details.className = 'think-block';
       details.innerHTML =
-        '<summary><span class="think-label">💭 深度思考<span class="think-dots"></span></span>' +
+        '<summary><span class="think-label">已完成思考</span>' +
         '<span class="think-time"></span></summary>' +
         '<div class="think-content"></div>';
       const tc = details.querySelector('.think-content');
       tc.textContent = thinkingText;
-      details.querySelector('.think-time').textContent = thinkingText.length + ' 字';
+      const secText = fmtThinkSeconds(thinkingSeconds);
+      if (secText) details.querySelector('.think-time').textContent = secText;
       wrap._think = details;
       wrap.appendChild(details);
     }
@@ -1580,8 +1727,18 @@
         return { ok: false, error: (e && e.message) ? String(e.message) : '系统保存失败' };
       }
     }
+    if (isTauri()) {
+      // 桌面端：交给 Rust 直接写进系统“下载/简聊”目录，避免大备份用 data URL 下载失败却假报成功
+      try {
+        const where = String(await tauriInvoke('save_export_file', { fileName: filename, content: text }) || '');
+        return { ok: true, where: where || '下载/简聊/' + filename };
+      } catch (e) {
+        const m = (e && e.message) ? String(e.message) : '';
+        return { ok: false, error: /[\u4e00-\u9fa5]/.test(m) ? m : '写入下载文件夹失败，请检查磁盘空间或权限' };
+      }
+    }
     try {
-      // 桌面 WebView / 浏览器：用 data URL 下载
+      // 纯浏览器：用 data URL 下载
       const url = 'data:' + mime + ';charset=utf-8,' + encodeURIComponent(text);
       const a = document.createElement('a');
       a.href = url;
@@ -1701,6 +1858,7 @@
         }
       });
       sortSessionsByActivity();
+      state.promptBaselines = {};
       saveSessions();
       renderSessions();
       // 若当前指向的会话被更新，重绘对话；否则保持当前视图
@@ -1766,8 +1924,10 @@
       e.stopPropagation();
       delete s.contextSummary;
       delete s.contextSummaryCount;
+      delete state.promptBaselines[s.id];
       saveSessions();
       renderChat();
+      updateCtxEst();
       toast('已取消上下文压缩，本地消息不受影响');
     };
     body.appendChild(text);
@@ -1802,6 +1962,7 @@
     const firstKeptIndex = indexed[total - keep].i;
     s.messages = s.messages.slice(firstKeptIndex);
     clearContextSummary(s);
+    delete state.promptBaselines[s.id];
     s.updatedAt = Date.now();
     state.visibleCount = RENDER_PAGE_MSGS;
     saveSessions();
@@ -1844,6 +2005,14 @@
     addStat('附件', (imgCount + fileCount) + ' 个', '图片 ' + imgCount + ' · 文件 ' + fileCount);
     addStat('本机占用', formatBytes(bytes), '含附件与摘要');
     addStat('上下文摘要', covered > 0 ? ('前 ' + covered + ' 条') : '未压缩', covered > 0 ? '发送时只带摘要+最近原文' : '超过 ' + RENDER_PAGE_MSGS + ' 条会分段显示');
+    const u = sessionUsage(s);
+    addStat('累计用量', u.count ? ('↑' + fmtTokens(u.input) + ' · ↓' + fmtTokens(u.output)) : '暂无',
+      u.count ? ((u.anyEst ? '含估算' : '服务商返回') + ' · 共 ' + u.count + ' 轮') : '发送消息后记录');
+    const usageCard = stats.lastElementChild;
+    if (usageCard) {
+      usageCard.classList.add('sm-stat-wide');
+      if (u.count) usageCard.title = '输入 ' + u.input + ' tokens · 输出 ' + u.output + ' tokens';
+    }
     body.appendChild(stats);
 
     const tip = makeEl('p', 'sm-note',
@@ -1988,7 +2157,7 @@
     const start = total - shown;
     if (start > 0) box.appendChild(buildHistoryBar(total, shown, start));
     indexed.slice(start).forEach(({ m, i }) => {
-      const { wrap } = mkMsg(m.role, m.content, false, i, m.thinking || '', m.attachments || []);
+      const { wrap } = mkMsg(m.role, m.content, false, i, m.thinking || '', m.attachments || [], m.thinkingSeconds);
       if (m.usage) renderUsageLine(wrap, m.usage);
       // 上次是被中断/空响应收尾的：重启或重绘后仍然能点「继续」接着写
       if (m.role === 'assistant' && m.interrupted && wrap._addContinue) wrap._addContinue(i);
@@ -2095,8 +2264,12 @@
     const raw = (e && e.message) ? String(e.message) : String(e || '未知错误');
     // 用户主动抛出的中文错误（含"｜原文"）直接用
     if (/[\u4e00-\u9fa5]/.test(raw) && !/Failed to fetch|NetworkError|Load failed/i.test(raw)) return raw;
-    if (/Failed to fetch/i.test(raw) || /NetworkError/i.test(raw) || /Load failed/i.test(raw)) {
+    if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) {
       return '连不上 AI 服务：请检查网络、API 地址是否正确。海外模型还需确认能正常访问外网';
+    }
+    // reqwest/Rust 侧连接失败（域名解析失败、拒绝连接、断网等）也给出可读提示，不把英文错误链直接甩给用户
+    if (/error sending request|client error \(connect\)|dns error|connection refused|tcp connect error|failed to lookup|network is unreachable|no route to host|connection reset/i.test(raw)) {
+      return '连不上 AI 服务：请检查网络、API 地址和代理设置。海外模型还需确认能正常访问外网';
     }
     // 证书/TLS 校验失败（reqwest 展开的错误链里会出现这些关键词），给出可操作的中文提示。
     if (/invalid certificate|certificate verify|unknown issuer|TLS|handshake|rustls|webpki|certificate required/i.test(raw)) {
@@ -2111,11 +2284,11 @@
   }
 
   // 判断当前模型属于哪套“思考/推理”参数体系。
-  // 2026 年起 DeepSeek、GLM、Kimi、Qwen 等新模型大多“默认开启思考”，
-  // 因此关闭思考时必须显式传 disabled/false，不能靠“不传参数”。
+  // capable=模型支持思考；alwaysOn=模型本身无法关闭思考（如 R1 / o1 / qwq）。
+  // 未知自定义模型不再假装支持，统一按“不支持”处理，避免界面开关和实际请求对不上。
   function thinkingCapability(conf) {
-    if (!conf) return { family: 'none', capable: false, forced: false };
-    if (conf.api === 'anthropic') return { family: 'anthropic', capable: true, forced: false };
+    if (!conf) return { family: 'none', vendor: '', capable: false, alwaysOn: false, offEffort: null };
+    if (conf.api === 'anthropic') return { family: 'anthropic', vendor: 'anthropic', capable: true, alwaysOn: false, offEffort: null };
     const id = conf.id || '';
     const model = String(conf.model || '').trim().toLowerCase();
     const base = String(conf.base || '').trim().toLowerCase();
@@ -2123,60 +2296,81 @@
     const bare = model.split('/').pop(); // 兼容 openrouter 等带厂商前缀的模型名
     const m = bare || model;
     if (id === 'deepseek' || /deepseek\.(com|cn)/.test(base) || /^deepseek/.test(m)) {
-      const forced = /reasoner|(?:^|[-_])r1(?:$|[-_])|thinking/.test(m);
-      return { family: 'thinking', vendor: 'deepseek', capable: true, forced };
+      const alwaysOn = /reasoner|(?:^|[-_])r1(?:$|[-_])|thinking/.test(m);
+      return { family: 'thinking', vendor: 'deepseek', capable: true, alwaysOn, offEffort: null };
     }
     if (id === 'glm' || /bigmodel\.cn|(?:^|\.)z\.ai/.test(base) || /^glm/.test(m)) {
       const capable = /glm-(?:4\.5|4\.6|4\.7|4v|5(?:[.\-v]|$))|glm-z1|(?:^|[-_])thinking/.test(m);
-      const forced = /glm-(?:5\.[34](?:-flashx?)?|4\.7|4\.5v|4\.6v)(?:$|-)|(?:^|[-_])thinking/.test(m);
-      return { family: 'thinking', vendor: 'glm', capable, forced: capable && forced };
+      const alwaysOn = /glm-(?:5\.[34](?:-flashx?)?|4\.7|4\.5v|4\.6v)(?:$|-)|(?:^|[-_])thinking/.test(m);
+      return { family: 'thinking', vendor: 'glm', capable, alwaysOn: capable && alwaysOn, offEffort: null };
     }
     if (id === 'qwen' || /dashscope|aliyuncs\.com/.test(base) || /^(?:qwen|qwq|qvq)/.test(m)) {
-      const forced = /qwq|qvq|thinking/.test(m);
-      return { family: 'enable_thinking', vendor: 'qwen', capable: true, forced };
+      const alwaysOn = /qwq|qvq|thinking/.test(m);
+      return { family: 'enable_thinking', vendor: 'qwen', capable: true, alwaysOn, offEffort: null };
     }
     if (id === 'kimi' || /moonshot|kimi\.(?:ai|com|cn)/.test(base) || /^(?:kimi|moonshot)/.test(m)) {
       const capable = /kimi-k[23]|k2\.\d|k3|thinking/.test(m);
-      const forced = /thinking|k3|k2\.7/.test(m);
-      return { family: 'thinking', vendor: 'kimi', capable, forced: capable && forced };
+      const alwaysOn = /thinking|k3|k2\.7/.test(m);
+      return { family: 'thinking', vendor: 'kimi', capable, alwaysOn: capable && alwaysOn, offEffort: null };
     }
     if (has(/^gpt-5/) || /^gpt-5/.test(m)) {
-      return { family: 'effort', vendor: 'openai', capable: true, forced: false, offEffort: 'minimal' };
+      return { family: 'effort', vendor: 'openai', capable: true, alwaysOn: false, offEffort: 'minimal' };
     }
     if (has(/^o[134](?:-|$)/) || /^o[134](?:-|$)/.test(m)) {
-      return { family: 'effort', vendor: 'openai', capable: true, forced: true };
+      return { family: 'effort', vendor: 'openai', capable: true, alwaysOn: true, offEffort: null };
     }
     if (has(/^gpt-(?:3|4)|^chatgpt/) || /^(?:gpt-(?:3|4)|chatgpt)/.test(m)) {
-      return { family: 'effort', vendor: 'openai', capable: false, forced: false };
+      return { family: 'effort', vendor: 'openai', capable: false, alwaysOn: false, offEffort: null };
     }
-    return { family: 'generic', vendor: 'custom', capable: true, forced: false };
+    return { family: 'generic', vendor: 'custom', capable: false, alwaysOn: false, offEffort: null };
   }
 
-  // 把思考开关翻译成对应厂商的参数；返回能力信息供界面提示
-  function applyThinkingParams(body, conf, think) {
+  function normalizeThinkingMode(v) {
+    return (v === 'on' || v === 'off' || v === 'auto') ? v : 'auto';
+  }
+  // 某个模型最终生效的思考模式：不支持→off；无法关闭→on；其余按用户选择（auto/on/off）
+  function effectiveThinkingMode(conf) {
     const cap = thinkingCapability(conf);
-    if (!cap.capable || cap.family === 'anthropic') return cap;
+    const requested = normalizeThinkingMode(
+      conf && conf.thinkingMode !== undefined ? conf.thinkingMode : state.cfg.thinkingMode
+    );
+    if (!cap.capable) return 'off';
+    if (cap.alwaysOn) return 'on';
+    return requested;
+  }
+  // 把自动/开启/关闭同步到旧字段，供 CLI 等仍读 thinking / thinkingEnabled 的模块兼容
+  function syncLegacyThinkingFields() {
+    const cap = thinkingCapability(provConf(state.cfg.provider));
+    const mode = effectiveThinkingMode(provConf(state.cfg.provider));
+    state.cfg.thinking = mode === 'on';
+    state.cfg.thinkingEnabled = mode !== 'off';
+    return cap;
+  }
+
+  // 把思考模式翻译成对应厂商的参数；auto 不注入任何字段，让服务商用自己的默认值
+  function applyThinkingParams(body, conf, mode) {
+    const cap = thinkingCapability(conf);
+    if (!cap.capable || cap.family === 'anthropic' || mode === 'auto') return cap;
+    const on = mode === 'on';
     if (cap.family === 'thinking') {
-      if (!cap.forced) body.thinking = { type: think ? 'enabled' : 'disabled' };
-      else if (think) body.thinking = { type: 'enabled' };
+      if (!cap.alwaysOn) body.thinking = { type: on ? 'enabled' : 'disabled' };
+      else if (on) body.thinking = { type: 'enabled' };
       // GLM / Kimi 的 reasoning_effort 只在部分新模型支持，传错会 400；用默认强度最稳。
       // DeepSeek 全系支持 reasoning_effort（high/max），显式给 high。
-      if (think && cap.vendor === 'deepseek') body.reasoning_effort = 'high';
+      if (on && cap.vendor === 'deepseek') body.reasoning_effort = 'high';
       return cap;
     }
     if (cap.family === 'enable_thinking') {
-      if (!cap.forced) body.enable_thinking = !!think;
-      else if (think) body.enable_thinking = true;
-      if (think) { body.temperature = 0.6; body.top_p = 0.95; }
+      if (!cap.alwaysOn) body.enable_thinking = on;
+      else if (on) body.enable_thinking = true;
+      if (on) { body.temperature = 0.6; body.top_p = 0.95; }
       return cap;
     }
     if (cap.family === 'effort') {
-      if (think) body.reasoning_effort = 'high';
-      else if (cap.offEffort) body.reasoning_effort = cap.offEffort;
+      if (on) body.reasoning_effort = 'high';
+      else if (mode === 'off' && cap.offEffort) body.reasoning_effort = cap.offEffort;
       return cap;
     }
-    // 未知 OpenAI 兼容自定义接口：开启时尝试标准 reasoning_effort，关闭时不额外注入字段
-    if (think) body.reasoning_effort = 'high';
     return cap;
   }
 
@@ -2264,8 +2458,23 @@
   }
   function fmtTokens(n) {
     const v = Math.max(0, Math.round(Number(n) || 0));
-    if (v >= 10000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
-    return String(v);
+    const lang = String((document.documentElement && document.documentElement.lang)
+      || (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN');
+    const zh = /^zh/i.test(lang);
+    const trim = (x) => String(Math.round(x * 10) / 10).replace(/\.0$/, '');
+    if (zh) {
+      if (v < 10000) return String(v);
+      if (v < 100000000) {
+        const w = Math.round(v / 1000) / 10; // 万，保留一位小数
+        if (w >= 10000) return trim(v / 100000000) + '亿';
+        return trim(w) + '万';
+      }
+      return trim(v / 100000000) + '亿';
+    }
+    if (v < 1000) return String(v);
+    if (v < 1000000) return trim(v / 1000) + 'K';
+    if (v < 1000000000) return trim(v / 1000000) + 'M';
+    return trim(v / 1000000000) + 'B';
   }
   // 一条消息塞进请求后的估算长度（多模态只算文字，每张图按 800 估）
   function estimateMessageTokens(m) {
@@ -2303,19 +2512,10 @@
     });
     return out;
   }
-  // 在消息气泡下渲染一行用量（只显示 token 数，不折算金额）
+  // 单轮 token 数不再铺在每条回复下面，精确累计放到「管理当前会话」详情里
   function renderUsageLine(wrap, u) {
     if (!wrap || !u) return;
-    let el = wrap.querySelector('.msg-usage');
-    if (!el) {
-      el = document.createElement('div');
-      el.className = 'msg-usage';
-      wrap.appendChild(el);
-    }
-    el.textContent = (u.est ? '≈ ' : '') + '↑' + fmtTokens(u.input) + ' · ↓' + fmtTokens(u.output);
-    el.title = u.est
-      ? '服务商没有返回用量，这是按字数估算的'
-      : '服务商返回的真实用量（↑ 输入 · ↓ 输出）';
+    wrap.dataset.usage = '↑' + fmtTokens(u.input) + ' · ↓' + fmtTokens(u.output);
   }
   function updateSessionUsage() {
     const el = $('session-usage');
@@ -2327,7 +2527,7 @@
     el.title = '本会话累计 ' + u.count + ' 轮'
       + (u.anyEst ? '（含按字数估算的部分）' : '（全部是服务商返回的真实值）');
   }
-  // 输入区右下角的"这次要发多少"预估
+  // 输入区右下角：只显示“上下文已用百分比”，精确 token 放在悬停提示里
   function updateCtxEst() {
     const el = $('ctx-est');
     if (!el) return;
@@ -2335,22 +2535,32 @@
     const s = currentSession();
     const input = String(($('input') && $('input').value) || '');
     const ratio = Number(state.estRatio) || 1;
-    let base = Number(state.lastPromptTokens) || 0;
+    // 基线按会话分开存：切到别的会话/新建对话时不会沿用上一个会话的输入 token
+    let base = state.currentId ? Number(state.promptBaselines[state.currentId]) || 0 : 0;
     if (!base && s) {
       base = Math.round((estimateTokens(systemPrompt()) + s.messages.reduce((n, m) => n + estimateMessageTokens(m), 0)) * ratio);
     }
     const total = Math.round(base) + Math.round(estimateTokens(input) * ratio);
-    el.textContent = '≈' + fmtTokens(total) + ' / ' + fmtTokens(budget);
+    if (!s || (!s.messages.length && !input.trim())) {
+      el.textContent = '';
+      el.title = '';
+      el.classList.remove('warn', 'over');
+      return;
+    }
+    const pct = Math.round((total / budget) * 100);
+    el.textContent = total > budget ? '上下文超出' : ('上下文已用 ' + Math.min(999, Math.max(0, pct)) + '%');
     el.classList.toggle('over', total > budget);
+    el.classList.toggle('warn', total <= budget && pct >= 80);
     el.title = total > budget
-      ? '超过预算，发送时会从最早的历史开始丢掉一部分'
-      : '这次大约发送 ' + fmtTokens(total) + ' tokens（含历史），预算 ' + fmtTokens(budget);
+      ? '已超过上下文上限，发送时会从最早的历史开始丢掉一部分'
+      : '这次大约发送 ' + fmtTokens(total) + ' / ' + fmtTokens(budget) + ' tokens（按字数估算，实际以服务商为准）';
   }
 
   // 根据协议类型构建 URL / headers / body
   function buildRequest(conf, messages) {
     const base = (conf.base || '').replace(/\/+$/, '');
-    const think = !!conf.thinking;
+    const mode = effectiveThinkingMode(conf);
+    const think = mode === 'on';
     if (conf.api === 'anthropic') {
       const mt = cfgMaxTokens();
       const body = {
@@ -2370,7 +2580,7 @@
           body.temperature = cfgTemperature();
         }
       } else {
-        // 未开思考：按用户在设置里的温度采样（此前 Anthropic 分支漏传，滑块对 Claude 无效）
+        // 未开思考（自动/关闭）：按用户在设置里的温度采样
         body.temperature = cfgTemperature();
       }
       return {
@@ -2396,7 +2606,7 @@
       // 请服务商在流末尾补一条 usage，才拿得到和账单一致的 token 数；不认这个字段的服务商会忽略它
       stream_options: { include_usage: true },
     };
-    applyThinkingParams(body, conf, think);
+    applyThinkingParams(body, conf, mode);
     return {
       url: base + '/chat/completions',
       headers: {
@@ -2408,8 +2618,8 @@
   }
 
   // 从一条 SSE data 里取出增量：返回 { text, reasoning, usage }
-  // usage 是服务商给的用量：add=false 表示覆盖（OpenAI 一次给全量、Anthropic 的 input 只给一次），
-  // add=true 表示累加（Anthropic 在 message_delta 里逐次给 output 累计值）
+  // usage 是服务商给的用量：add=false 表示覆盖（OpenAI 一次给全量；Anthropic 的 input 只给一次，
+  // message_delta 里的 output_tokens 也是这条消息累计到当前的输出总量，不是增量，必须覆盖而不是累加）
   function extractDelta(obj, api) {
     if (api === 'anthropic') {
       if (obj.type === 'message_start' && obj.message && obj.message.usage) {
@@ -2421,7 +2631,7 @@
         return { text: '', reasoning: '', usage: { input: inputTotal, add: false } };
       }
       if (obj.type === 'message_delta' && obj.usage && typeof obj.usage.output_tokens === 'number') {
-        return { text: '', reasoning: '', usage: { output: obj.usage.output_tokens, add: true } };
+        return { text: '', reasoning: '', usage: { output: obj.usage.output_tokens, add: false } };
       }
       // Anthropic: text_delta -> 正文；thinking_delta -> 思考过程
       if (obj.type === 'content_block_delta' && obj.delta) {
@@ -2469,21 +2679,34 @@
     let reasoning = '';
     let thinkStarted = 0;
     let thinkTouched = false;
+    let thinkDone = false;
+    let thinkSeconds = 0;
     let buf = '';
     // 本轮真实用量：优先用服务商在流里返回的 usage，拿不到时由调用方按字数估算
     const used = { input: 0, output: 0 };
     let lastPaint = 0;
-    // 思考区实时更新（思考中保持展开与动画；正文开始输出后自动收起）
+    // 思考区：默认只显示“正在思考…”一行，用户点开才看过程；结束后折叠为“已完成思考 · N 秒”
+    const finishThink = (doneLabel) => {
+      if (!reasoning || thinkDone) return;
+      thinkDone = true;
+      if (thinkStarted) thinkSeconds = Math.max(1, Math.round((performance.now() - thinkStarted) / 1000));
+      const t = aiWrap._think;
+      if (!t) return;
+      t.classList.remove('thinking');
+      const label = t.querySelector('.think-label');
+      if (label) label.textContent = doneLabel || '已完成思考';
+      const time = t.querySelector('.think-time');
+      if (time) time.textContent = thinkSeconds ? thinkSeconds + ' 秒' : '';
+    };
     const paintThink = () => {
       const t = aiWrap._think;
       if (!t) return;
       t.querySelector('.think-content').textContent = reasoning;
-      t.querySelector('.think-time').textContent = reasoning.length + ' 字';
     };
-    const settleThink = (collapse) => {
+    const settleThink = (collapse, doneLabel) => {
+      finishThink(doneLabel);
       const t = aiWrap._think;
       if (!t) return;
-      t.classList.remove('thinking');
       if (collapse && !thinkTouched) t.open = false;
     };
 
@@ -2519,8 +2742,7 @@
     // 统一的"停止/超时"收尾（fetch 的 AbortError 与代理的停止标志共用）
     const finishStopped = () => {
       if (reasoning) paintThink();
-      settleThink(true);
-      if (!reply && reasoning && aiWrap._think) aiWrap._think.open = true;
+      settleThink(true, '思考已停止');
       const reason = flags.manualStop ? 'manual' : (flags.timedOut ? 'timeout' : 'manual');
       const tail = reason === 'timeout'
         ? '<em>（太久没响应，已自动停止）</em>'
@@ -2529,7 +2751,7 @@
       aiBubble.innerHTML = renderMarkdown(shownStop) + ((prefix || reply) ? '\n\n' : '') + tail;
       aiWrap._rawText = shownStop;
       if (reason === 'timeout') toast('太久没收到回复，已自动停止');
-      return { ok: false, reply, reasoning, stopReason: reason, usage: used };
+      return { ok: false, reply, reasoning, stopReason: reason, usage: used, thinkingSeconds: thinkSeconds };
     };
 
     // 解析单独一行 SSE data（两种传输模式共用）
@@ -2559,9 +2781,8 @@
         if (!aiWrap._think) {
           const details = document.createElement('details');
           details.className = 'think-block thinking';
-          details.open = true;
           details.innerHTML =
-            '<summary><span class="think-label">💭 深度思考<span class="think-dots"></span></span>' +
+            '<summary><span class="think-label">正在思考<span class="think-dots"></span></span>' +
             '<span class="think-time"></span></summary><div class="think-content"></div>';
           const sum = details.querySelector('summary');
           if (sum) sum.addEventListener('click', () => { thinkTouched = true; });
@@ -2724,7 +2945,6 @@
       if (flags.manualStop || flags.timedOut) return finishStopped();
       if (reasoning) paintThink();
       settleThink(true);
-      if (!reply && reasoning && aiWrap._think) aiWrap._think.open = true;
       if (reply || prefix) {
         aiBubble.innerHTML = renderMarkdown(stripMemTags(prefix + reply));
       } else if (reasoning) {
@@ -2735,10 +2955,10 @@
         addSysMsg('本次请求没有拿到回复内容', true);
       }
       aiWrap._rawText = stripMemTags(prefix + reply);
-      return { ok: !!(reply || reasoning), reply, reasoning, stopReason: (reply || reasoning) ? '' : 'empty', usage: used };
+      return { ok: !!(reply || reasoning), reply, reasoning, stopReason: (reply || reasoning) ? '' : 'empty', usage: used, thinkingSeconds: thinkSeconds };
     } catch (e) {
       if (reasoning) paintThink();
-      settleThink(true);
+      settleThink(true, '思考已停止');
       if (e.name === 'AbortError' || flags.manualStop || flags.timedOut) {
         return finishStopped();
       }
@@ -2748,11 +2968,11 @@
         aiBubble.innerHTML = renderMarkdown(stripMemTags(prefix + reply)) + '\n\n<em>（回复中断：' + escapeHtml(msg) + '）</em>';
         aiWrap._rawText = stripMemTags(prefix + reply);
         addSysMsg('回复中断：' + msg, true);
-        return { ok: false, reply, reasoning, stopReason: 'error', usage: used };
+        return { ok: false, reply, reasoning, stopReason: 'error', usage: used, thinkingSeconds: thinkSeconds };
       }
       aiBubble.innerHTML = '<span style="color:var(--error)">' + escapeHtml(msg) + '</span>';
       addSysMsg('请求失败：' + msg, true);
-      return { ok: false, reply, reasoning, stopReason: 'error', usage: used };
+      return { ok: false, reply, reasoning, stopReason: 'error', usage: used, thinkingSeconds: thinkSeconds };
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
       if (state.activeReqId === reqId) state.stopFlags = null;
@@ -2807,7 +3027,7 @@
     updateSendBtn();
     let res = null;
     try {
-      const req = buildRequest({ ...pre.conf, key: pre.liveKey, thinking: false }, [{ role: 'user', content: prompt }]);
+      const req = buildRequest({ ...pre.conf, key: pre.liveKey, thinkingMode: 'off' }, [{ role: 'user', content: prompt }]);
       const tempWrap = document.createElement('div');
       const tempBubble = document.createElement('div');
       tempWrap._think = null;
@@ -2832,6 +3052,7 @@
       const target = state.sessions.find((x) => x.id === s.id) || s;
       target.contextSummary = res.reply.trim();
       target.contextSummaryCount = cut;
+      delete state.promptBaselines[target.id];
       target.updatedAt = Date.now();
       saveSessions();
       if (state.currentId === target.id) renderChat();
@@ -2852,63 +3073,57 @@
     // 续写模式：prefix 是这条回复已经写出来的部分，渲染时拼在增量前面
     const prefix = String(opts.prefix || '');
     // 本地 s.messages 始终完整保留；发给 AI 时：
-    // 1) 有压缩摘要 → 摘要 + 最近的原文消息；
-    // 2) 没有摘要 → 最近 MAX_SEND_MSGS 条（与后端 trim_messages 规则一致）。
+    // 1) 有压缩摘要 → 摘要 + 最近的原文消息（摘要单独保留，不参与条数裁剪，避免聊久了摘要被挤掉）；
+    // 2) 没有摘要 → 最近几条原文消息（与后端 trim_messages 规则一致）。
     const filtered = s.messages.filter((m) => m.role !== 'system');
     const caps = conf.caps || { vision: false, files: false };
-    let messages;
     const covered = s.contextSummary ? Math.min(s.contextSummaryCount || 0, filtered.length) : 0;
+    const summaryMsgs = [];
+    let recentAll;
     if (s.contextSummary && covered > 0) {
-      let recent = filtered.slice(covered).map((m) => prepareMessageForModel(m, caps));
-      // 摘要后紧跟的第一条若是 assistant（极少见），去掉它，保证对话以用户消息开始
-      if (recent[0] && recent[0].role === 'assistant') recent = recent.slice(1);
-      messages = [
+      summaryMsgs.push(
         { role: 'user', content: '【更早对话摘要，仅供你了解上下文】\n' + s.contextSummary },
-        { role: 'assistant', content: '已了解上述摘要。' },
-      ].concat(recent);
+        { role: 'assistant', content: '已了解上述摘要。' }
+      );
+      recentAll = filtered.slice(covered).map((m) => prepareMessageForModel(m, caps));
+      // 摘要后紧跟的第一条若是 assistant（极少见），去掉它，保证对话以用户消息开始
+      if (recentAll[0] && recentAll[0].role === 'assistant') recentAll = recentAll.slice(1);
     } else {
-      messages = filtered.map((m) => prepareMessageForModel(m, caps));
+      recentAll = filtered.map((m) => prepareMessageForModel(m, caps));
     }
     const limit = cfgSendLimit();
-    if (messages.length > limit) {
-      messages = messages.slice(-limit);
+    const maxRecent = Math.max(1, limit - summaryMsgs.length);
+    let recent = recentAll;
+    if (recent.length > maxRecent) {
+      recent = recent.slice(-maxRecent);
       // 尽量从一轮的开头（user）开始，避免把 assistant 孤零零丢在最前
-      if (messages[0] && messages[0].role === 'assistant') messages = messages.slice(1);
-      if (!state.trimNotified) {
-        state.trimNotified = true;
-        toast('对话较长，已只发送最近 ' + limit + ' 条给 AI；可点左侧「压缩上下文」保留前文要点', 4200);
-      }
+      if (recent[0] && recent[0].role === 'assistant') recent = recent.slice(1);
     }
     // 再按 token 预算收紧（第二个约束：一条长文档能顶几十条闲聊，光按条数不划算）。
-    // 预算只算"发出去的内容"，给回复预留的 max_tokens 不占这份额度。
+    // 预算只算"发出去的内容"，给回复预留的 max_tokens 不占这份额度；摘要占用的预算先扣掉，但摘要本身始终保留。
     const budget = cfgCtxTokens();
-    let acc = estimateTokens(systemPrompt());
+    let acc = estimateTokens(systemPrompt()) + summaryMsgs.reduce((n, m) => n + estimateMessageTokens(m), 0);
     const kept = [];
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const t = estimateMessageTokens(messages[i]);
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const t = estimateMessageTokens(recent[i]);
       if (kept.length && acc + t > budget) break;
-      kept.unshift(messages[i]);
+      kept.unshift(recent[i]);
       acc += t;
     }
     if (kept.length && kept[0] && kept[0].role === 'assistant') kept.shift();
-    if (!kept.length && messages.length) kept.push(messages[messages.length - 1]);
-    if (kept.length < messages.length) {
-      const dropped = messages.length - kept.length;
-      messages = kept;
-      if (!state.trimNotified) {
-        state.trimNotified = true;
-        toast('上下文超过 ' + fmtTokens(budget) + ' tokens 预算，已丢掉最早的 ' + dropped + ' 条', 4200);
-      }
-    }
-    const cap = thinkingCapability(conf);
-    if (state.cfg.thinking && cap.family !== 'anthropic' && !cap.capable) {
-      toast('当前模型可能不支持思考模式，将按普通模式发送', 2800);
+    if (!kept.length && recent.length) kept.push(recent[recent.length - 1]);
+    const dropped = recentAll.length - kept.length;
+    let messages = summaryMsgs.concat(kept);
+    if (dropped > 0 && !state.trimNotified) {
+      state.trimNotified = true;
+      toast('对话较长，已省略 ' + dropped + ' 条较早消息；可点左侧「压缩上下文」把前文压缩成摘要', 4200);
     }
     // 续写：末尾追加一条「接着往下写」的指令。只存在于本次请求，不写进会话历史。
     if (opts.continuation) {
       messages = messages.concat([{ role: 'user', content: CONTINUE_PROMPT }]);
     }
-    const req = buildRequest({ ...conf, key: liveKey, thinking: state.cfg.thinking }, messages);
+    const requestEstIn = estimateTokens(systemPrompt()) + messages.reduce((n, x) => n + estimateMessageTokens(x), 0);
+    const req = buildRequest({ ...conf, key: liveKey, thinkingMode: state.cfg.thinkingMode }, messages);
     let aiWrap, aiBubble;
     if (opts.wrap && opts.bubble) {
       // 续写复用原气泡：旧思考块留在原位，新思考另起一块，避免把旧内容覆盖掉
@@ -2939,7 +3154,7 @@
     try {
       res = await streamReply(req, conf.api, aiWrap, aiBubble, reqId, prefix);
     } catch (e) {
-      res = { ok: false, reply: '', reasoning: '', stopReason: 'error', usage: { input: 0, output: 0 } };
+      res = { ok: false, reply: '', reasoning: '', stopReason: 'error', usage: { input: 0, output: 0 }, thinkingSeconds: 0 };
       try {
         aiBubble.innerHTML = '<span style="color:var(--error)">' + escapeHtml('渲染回复时出错：' + describeError(e)) + '</span>';
         addSysMsg('渲染回复时出错，已恢复可继续对话', true);
@@ -2954,6 +3169,7 @@
       if (res.reply || res.reasoning) {
         target.content = (target.content || '') + (res.reply || '');
         if (res.reasoning) target.thinking = (target.thinking ? target.thinking + '\n' : '') + res.reasoning;
+        if (res.thinkingSeconds) target.thinkingSeconds = (Number(target.thinkingSeconds) || 0) + res.thinkingSeconds;
         const uu2 = res.usage || {};
         const prevU = target.usage || { input: 0, output: 0, est: false };
         if (uu2.input || uu2.output) {
@@ -2973,8 +3189,11 @@
         s.updatedAt = Date.now();
         if (target.usage) {
           renderUsageLine(aiWrap, target.usage);
-          state.lastPromptTokens = target.usage.input;
+          // 用量是「本次请求」的输入 token（续写多次会累计进 target.usage 作为花费统计）；
+          // 当前上下文基线取最近一次请求的输入量
+          state.promptBaselines[s.id] = (uu2.input || uu2.output) ? (Number(uu2.input) || requestEstIn) : requestEstIn;
           updateSessionUsage();
+          updateCtxEst();
         }
       }
       // 续写之后仍然可能被打断，留一个可继续的入口；真写完了就把按钮收掉
@@ -2989,9 +3208,10 @@
     } else if (res.reply || res.reasoning) {
       const msg = { role: 'assistant', content: res.reply || '', provider: state.cfg.provider };
       if (res.reasoning) msg.thinking = res.reasoning;
+      if (res.thinkingSeconds) msg.thinkingSeconds = res.thinkingSeconds;
       // 用量：服务商给了真值就存真值，没给就按字数估算并打 est 标记
       const uu = res.usage || { input: 0, output: 0 };
-      const estIn = estimateTokens(systemPrompt()) + messages.reduce((n, x) => n + estimateMessageTokens(x), 0);
+      const estIn = requestEstIn;
       if (uu.input || uu.output) {
         msg.usage = { input: uu.input || 0, output: uu.output || 0, est: false };
         // 拿真实值反推估算系数：中文实际 token 数往往比"一字一 token"低，这里慢慢校准
@@ -3009,8 +3229,9 @@
       // 统计必须在入库之后算，否则累计会落后一轮
       if (msg.usage) {
         renderUsageLine(aiWrap, msg.usage);
-        state.lastPromptTokens = msg.usage.input;
+        state.promptBaselines[s.id] = msg.usage.input;
         updateSessionUsage();
+        updateCtxEst();
       }
       // 被停止 / 超时 / 出错 / 空响应：这条回复没写完，给一个「继续」入口
       if (aiWrap._addContinue && !res.ok) aiWrap._addContinue(newIdx);
@@ -3058,13 +3279,16 @@
       const userMsg = { role: 'user', content: text };
       if (attachments.length) userMsg.attachments = attachments;
       s.messages.push(userMsg);
+      delete state.promptBaselines[s.id];
       s.updatedAt = Date.now();
       // 只追加新气泡，不整表重绘（保留已有气泡上的按钮状态）
       $('chat-inner').appendChild(mkMsg('user', text, false, userIdx, '', attachments).wrap);
       $('input').value = '';
       state.pendingAttachments = [];
+      state.attachEpoch = (state.attachEpoch || 0) + 1;
       renderAttachPreview();
       autoResizeInput();
+      updateCtxEst();
       saveSessions(); renderSessions(); scrollBottom(true);
       state.preparing = false;
       updateSendBtn();
@@ -3085,6 +3309,11 @@
     const s = currentSession();
     if (!s || !s.messages[idx] || s.messages[idx].role !== 'assistant') return;
     const sid = s.id;
+    // 重新生成旧回复会连同后面的对话一起删掉：有后续消息时必须先让用户确认
+    const laterCount = s.messages.slice(idx + 1).filter((m) => m && m.role !== 'system').length;
+    if (laterCount > 0) {
+      if (!confirm('这条回复之后还有 ' + laterCount + ' 条消息。重新生成会删除这条回复及其后的全部消息，且无法恢复。确定继续？')) return;
+    }
     state.preparing = true;
     updateSendBtn();
     try {
@@ -3099,8 +3328,10 @@
       if (capErr) { toast(capErr, 4800); return; }
       // 从问题处截断（保留问题本身，丢弃旧回复及其后所有消息）
       s.messages = s.messages.slice(0, qIdx + 1);
-      // 如果被截掉的消息里包含摘要覆盖的前文，摘要失效，一并清掉避免张冠李戴
-      if ((s.contextSummaryCount || 0) > qIdx + 1) clearContextSummary(s);
+      // 被重新生成的提问本身若落在摘要覆盖范围内（摘要覆盖前 N 条，即下标 0..N-1），
+      // 截断后摘要和当前问题对不上，必须清掉摘要；否则 callAI 会从摘要之后开始取，把当前问题也跳过。
+      if ((s.contextSummaryCount || 0) > qIdx) clearContextSummary(s);
+      delete state.promptBaselines[sid];
       s.updatedAt = Date.now();
       saveSessions();
       renderChat();
@@ -3171,6 +3402,7 @@
       s.messages = s.messages.slice(0, idx);
       // 被编辑位置落在摘要覆盖范围内：原摘要已不准确，清掉
       if ((s.contextSummaryCount || 0) > idx) clearContextSummary(s);
+      delete state.promptBaselines[sid];
       const nextMsg = { role: 'user', content: text };
       if (oldAtts.length) nextMsg.attachments = oldAtts;
       s.messages.push(nextMsg);
@@ -3384,6 +3616,7 @@
           settingsDraft.customIds = (settingsDraft.customIds || []).filter((x) => x !== key);
           if (settingsDraft.customModels) delete settingsDraft.customModels[key];
           if (settingsDraft.providers) delete settingsDraft.providers[key];
+          if (settingsDraft.keys) delete settingsDraft.keys[key];
           settingsDraft.deletedKeys = settingsDraft.deletedKeys || [];
           if (settingsDraft.deletedKeys.indexOf(key) < 0) settingsDraft.deletedKeys.push(key);
           if (settingsDraft.provider === key) {
@@ -3466,17 +3699,50 @@
         keyInp.placeholder = '读取中…';
         keyInp.autocomplete = 'off';
         keyInp.value = (settingsDraft.keys && settingsDraft.keys[key]) || '';
+        let savedExists = false;
+        let keyLoaded = false;
+        const keyClear = document.createElement('button');
+        keyClear.type = 'button';
+        keyClear.className = 'mc-key-clear hidden';
+        keyClear.textContent = '清除已保存的密钥';
+        keyClear.title = '删除这个服务已保存的 API Key（保存设置后生效）';
+        const syncKeyUi = () => {
+          const deleted = (settingsDraft.deletedKeys || []).indexOf(key) >= 0;
+          const hasSaved = savedExists && !deleted;
+          keyClear.classList.toggle('hidden', !hasSaved);
+          if (keyLoaded) keyInp.placeholder = hasSaved ? '已保存（留空不变）' : 'sk-…';
+        };
         keyInp.addEventListener('input', () => {
           if (!settingsDraft.keys) settingsDraft.keys = {};
           const fresh = keyInp.value.trim();
-          if (fresh) settingsDraft.keys[key] = fresh;
-          else delete settingsDraft.keys[key];
+          if (fresh) {
+            settingsDraft.keys[key] = fresh;
+            settingsDraft.deletedKeys = (settingsDraft.deletedKeys || []).filter((x) => x !== key);
+          } else {
+            delete settingsDraft.keys[key];
+          }
+          syncKeyUi();
         });
+        keyClear.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!confirm('清除这个服务已保存的 API Key？')) return;
+          if (settingsDraft.keys) delete settingsDraft.keys[key];
+          if (!settingsDraft.deletedKeys) settingsDraft.deletedKeys = [];
+          if (settingsDraft.deletedKeys.indexOf(key) < 0) settingsDraft.deletedKeys.push(key);
+          keyInp.value = '';
+          savedExists = false;
+          syncKeyUi();
+          keyInp.focus();
+        };
         keyLabel.appendChild(keyInp);
+        keyLabel.appendChild(keyClear);
         grid.appendChild(keyLabel);
         keyGet(key).then((saved) => {
+          savedExists = !!saved;
+          keyLoaded = true;
           if (!keyInp.isConnected) return;
-          keyInp.placeholder = saved ? '已保存（留空不变）' : 'sk-…';
+          syncKeyUi();
         });
         body.appendChild(grid);
 
@@ -3637,7 +3903,7 @@
         body.appendChild(modelsBox);
         const tip = document.createElement('p');
         tip.className = 'mc-tip';
-        tip.textContent = '圆点选当前模型；密钥留空表示保持不变；图片识别 / 文件按模型分别勾选。';
+        tip.textContent = '圆点选当前模型；密钥留空表示保持不变，也可点「清除已保存的密钥」；图片识别 / 文件按模型分别勾选。';
         body.appendChild(tip);
         card.appendChild(body);
       }
@@ -3668,14 +3934,15 @@
     const conf = provConf(key, settingsDraft);
     if (!conf.base.trim()) { toast('先填写 API 地址'); return; }
     let liveKey = (settingsDraft.keys && settingsDraft.keys[key]) || '';
-    if (!String(liveKey).trim()) liveKey = await keyGet(key);
+    const pendingCleared = (settingsDraft.deletedKeys || []).indexOf(key) >= 0;
+    if (!String(liveKey).trim() && !pendingCleared) liveKey = await keyGet(key);
     if (!String(liveKey || '').trim()) { toast('先填写 API Key 再测试'); return; }
     const png = probePngDataUrl();
     if (!png) { toast('无法生成测试图片'); return; }
     const oldLabel = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
     try {
-      const probeConf = { ...conf, key: String(liveKey).trim(), thinking: false };
+      const probeConf = { ...conf, key: String(liveKey).trim(), thinkingMode: 'off' };
       const probeMsg = {
         role: 'user',
         content: '这张图是纯色方块，请直接回答它是什么颜色（只回答一个颜色词）。',
@@ -3771,7 +4038,6 @@
       // 对话页字段也要放进草稿，否则打开设置时 select/textarea 会拿到 undefined（显示成 undefined，保存还会写坏配置）
       role: (ROLE_PROMPTS[state.cfg.role] !== undefined || state.cfg.role === 'custom') ? state.cfg.role : 'general',
       customPrompt: typeof state.cfg.customPrompt === 'string' ? state.cfg.customPrompt : '',
-      thinkingEnabled: state.cfg.thinkingEnabled === true,
       theme: state.cfg.theme || 'follow',
       fontFamily: state.cfg.fontFamily || '',
       edgeGlow: state.cfg.edgeGlow !== false,
@@ -3795,7 +4061,6 @@
     $('set-role').value = settingsDraft.role || 'general';
     $('set-prompt').value = settingsDraft.customPrompt || '';
     $('set-prompt').disabled = settingsDraft.role !== 'custom';
-    $('set-think-enabled').checked = !!settingsDraft.thinkingEnabled;
     // 采样参数：填入草稿值并绑定温度滑块的实时读数
     $('set-temp').value = String(settingsDraft.temperature);
     $('set-send-limit').value = String(settingsDraft.maxSendMsgs);
@@ -3813,7 +4078,7 @@
     setSettingsTab(tab || 'models');
     $('settings-panel').classList.remove('hidden');
   }
-  // 温度滑块读数（0~1.5，实时显示语义提示）
+  // 温度滑块读数（0~2，实时显示语义提示）
   function updateTempLabel() {
     const el = $('set-temp-val');
     const inp = $('set-temp');
@@ -3913,9 +4178,6 @@
     const roleVal = $('set-role').value;
     state.cfg.role = (ROLE_PROMPTS[roleVal] !== undefined || roleVal === 'custom') ? roleVal : 'general';
     state.cfg.customPrompt = String($('set-prompt').value || '').trim();
-    const thinkOn = !!$('set-think-enabled').checked;
-    const thinkWasEnabled = state.cfg.thinkingEnabled;
-    state.cfg.thinkingEnabled = thinkOn;
     state.cfg.fontFamily = $('set-font').value || '';
     applyFont(state.cfg.fontFamily);
     state.cfg.edgeGlow = !!$('set-edge-glow').checked;
@@ -3929,8 +4191,7 @@
     state.cfg.maxSendMsgs = Math.round(readNum('set-send-limit', DEFAULT_SEND_MSGS, 4, 200));
     state.cfg.ctxTokens = Math.round(readNum('set-ctx-tokens', 8000, 1000, 200000));
     state.cfg.maxTokens = Math.round(readNum('set-max-tokens', DEFAULT_MAX_TOKENS, 256, 65536));
-    if (!state.cfg.thinkingEnabled) state.cfg.thinking = false;
-    else if (!thinkWasEnabled) state.cfg.thinking = true;
+    syncLegacyThinkingFields();
     saveConfig();
     // 主题即时生效（applyTheme 会写 paint 缓存与配置）
     applyTheme($('set-theme').value);
@@ -3941,11 +4202,16 @@
     renderModelMenu();
     updateCtxEst();
     $('settings-panel').classList.add('hidden');
-    // 等密钥写入/删除全部完成再提示（Rust 侧有锁串行化，不会互相覆盖）
-    const results = await Promise.all([
-      ...Object.keys(pendingKeys).map((id) => keySave(id, pendingKeys[id])),
-      ...pendingDeletes.map((id) => keyDelete(id)),
-    ]);
+    // 等密钥写入/删除全部完成再提示：先删后写，避免“删服务后又被并发保存写回密钥”
+    const results = [];
+    for (const id of pendingDeletes) {
+      if (String(pendingKeys[id] || '').trim()) continue; // 同一个服务又填了新密钥，不删
+      results.push(await keyDelete(id));
+    }
+    for (const id of Object.keys(pendingKeys)) {
+      const v = String(pendingKeys[id] || '').trim();
+      if (v) results.push(await keySave(id, v));
+    }
     const allOk = results.every(Boolean);
     // 密钥状态可能刚变化：立即重算并刷新引导语，避免「填过了提示还在、必须重启才消失」
     await refreshKeyReady();
@@ -3992,22 +4258,38 @@
     const top = $('topbar-model');
     if (top) top.textContent = label;
     updateAttachButtons();
+    updateThinkToggle();
   }
   function updateThinkToggle() {
     const btn = $('think-toggle');
     if (!btn) return;
-    // 总开关关闭时隐藏输入框的思考开关
-    if (!state.cfg.thinkingEnabled) {
-      btn.classList.add('hidden');
-      return;
-    }
+    const conf = provConf(state.cfg.provider);
+    const cap = thinkingCapability(conf);
+    const label = btn.querySelector('#think-toggle-label') || btn.querySelector('span');
+    const mode = effectiveThinkingMode(Object.assign({}, conf, { thinkingMode: state.cfg.thinkingMode }));
+    const locked = !cap.capable || cap.alwaysOn;
+    const shownMode = !cap.capable ? 'off' : (cap.alwaysOn ? 'on' : mode);
     btn.classList.remove('hidden');
-    const on = !!state.cfg.thinking;
-    btn.classList.toggle('on', on);
-    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.title = on
-      ? '思考模式已开启：请求模型进行深度思考（推理）。点击可关闭'
-      : '思考模式已关闭：请求模型不进行深度思考。点击可开启';
+    btn.classList.toggle('locked', locked);
+    btn.classList.toggle('on', shownMode === 'on');
+    btn.classList.toggle('auto', !locked && shownMode === 'auto');
+    btn.setAttribute('aria-pressed', shownMode === 'on' ? 'true' : 'false');
+    if (label) {
+      label.textContent = !cap.capable
+        ? '思考：不支持'
+        : (cap.alwaysOn ? '思考：始终开启' : '思考：' + (shownMode === 'on' ? '开启' : (shownMode === 'off' ? '关闭' : '自动')));
+    }
+    if (!cap.capable) {
+      btn.title = '当前模型不支持思考模式';
+    } else if (cap.alwaysOn) {
+      btn.title = '当前模型始终进行深度思考，无法关闭';
+    } else if (shownMode === 'auto') {
+      btn.title = '自动：由模型决定是否深度思考；点击切换为开启';
+    } else if (shownMode === 'on') {
+      btn.title = '开启：请求模型进行深度思考；点击切换为关闭';
+    } else {
+      btn.title = '关闭：请求模型不进行深度思考；点击切换为自动';
+    }
   }
   function renderModelMenu() {
     const menu = $('model-menu');
@@ -4081,6 +4363,7 @@
         models: models,
       });
     }
+    syncLegacyThinkingFields();
     saveConfig();
     updateModelBadge();
     renderModelMenu();
@@ -4102,6 +4385,7 @@
     if (!confirm('清空当前对话的消息？')) return;
     s.messages = [];
     clearContextSummary(s);
+    delete state.promptBaselines[s.id];
     state.visibleCount = RENDER_PAGE_MSGS;
     s.updatedAt = Date.now();
     saveSessions();
@@ -4277,22 +4561,21 @@
       $('model-menu').classList.toggle('hidden');
     };
     $('model-menu').onclick = (e) => e.stopPropagation();
-    // 思考模式开关：即时持久化
+    // 思考模式开关：自动 → 开启 → 关闭 → 自动，即时持久化
     $('think-toggle').onclick = () => {
-      state.cfg.thinking = !state.cfg.thinking;
-      saveConfig();
-      updateThinkToggle();
       const c = provConf(state.cfg.provider);
       const cap = thinkingCapability(c);
-      if (state.cfg.thinking) {
-        toast(cap.family !== 'anthropic' && !cap.capable
-          ? '已开启思考，但当前模型可能不支持思考模式'
-          : '思考模式已开启');
-      } else {
-        toast(cap.forced
-          ? '已关闭开关，但当前模型强制思考，无法真正关闭'
-          : '思考模式已关闭');
-      }
+      if (!cap.capable) { toast('当前模型不支持思考模式'); return; }
+      if (cap.alwaysOn) { toast('当前模型始终思考，无法关闭'); return; }
+      const cur = normalizeThinkingMode(state.cfg.thinkingMode);
+      const next = cur === 'auto' ? 'on' : (cur === 'on' ? 'off' : 'auto');
+      state.cfg.thinkingMode = next;
+      syncLegacyThinkingFields();
+      saveConfig();
+      updateThinkToggle();
+      if (next === 'auto') toast('思考模式：自动（由模型决定）');
+      else if (next === 'on') toast('思考模式：已开启');
+      else toast('思考模式：已关闭');
     };
     document.addEventListener('click', () => $('model-menu').classList.add('hidden'));
     document.querySelectorAll('[data-close]').forEach((el) => {
@@ -4345,7 +4628,7 @@
   // tauri.android.conf.json 保持 visible:true），
   // 等主题 / 字体 / 侧栏 / 首屏消息都落到 DOM 后再让 Rust 侧 show()。
   // 这样用户看到的第一帧就是成品外观，不会再出现「WebView2 白底 → 浅色界面 → 暗色界面」的白屏闪动。
-  // 后端另有 1.5s 看门狗兜底，前端脚本异常时窗口也不会一直不显示。
+  // 后端另有 3s 看门狗（大于前端配置 800ms + 会话 1200ms 的启动等待上限）兜底，前端脚本异常时窗口也不会一直不显示。
   let windowShown = false;
   function notifyReady() {
     if (windowShown) return;
@@ -4365,22 +4648,46 @@
     if (document.title && document.title.indexOf('简聊') === 0) document.title = APP_TITLE;
   }
 
+  // 安卓系统返回键：先关弹窗/菜单/侧栏，再停生成，最后才交回系统退出应用（由 MainActivity 调用）
+  function handleAndroidBack() {
+    const sp = $('settings-panel');
+    if (sp && !sp.classList.contains('hidden')) { closeSettings(); return true; }
+    const sm = $('session-manager');
+    if (sm && !sm.classList.contains('hidden')) { sm.classList.add('hidden'); return true; }
+    const av = $('attachment-viewer');
+    if (av && !av.classList.contains('hidden')) {
+      av.classList.add('hidden');
+      if ($('att-viewer-body')) $('att-viewer-body').innerHTML = '';
+      return true;
+    }
+    const mm = $('model-menu');
+    if (mm && !mm.classList.contains('hidden')) { mm.classList.add('hidden'); return true; }
+    if (isNarrowScreen() && !state.cfg.sidebarCollapsed) { toggleSidebar(); return true; }
+    if (state.generating) { stopGeneration(); toast('已停止生成'); return true; }
+    return false;
+  }
+  window.__jianliaoHandleBack = handleAndroidBack;
+
   async function init() {
     loadConfig();
     // 配置下沉：等 config.json（权威源）合并完成再应用主题/字体/侧栏，最多等 800ms 防止异常卡住首屏
-    // （Tauri 未初始化/纯浏览器调试时 hydrate 立即返回；窗口看门狗仍兜底显示）
+    // 超时后 init 按缓存继续，迟到的读盘结果直接作废（token.cancelled），不再覆盖用户可能已经改过的配置。
+    const cfgToken = { cancelled: false, timedOut: false };
     await Promise.race([
-      hydrateConfigFromStore(),
-      new Promise((r) => setTimeout(r, 800)),
+      hydrateConfigFromStore(cfgToken).catch(() => false),
+      new Promise((r) => setTimeout(() => { cfgToken.timedOut = true; cfgToken.cancelled = true; r(); }, 800)),
     ]);
     loadSessions();
-    // 会话下沉到本地磁盘：等 sessions.json 读完/迁移完再首屏渲染，避免先闪旧缓存
+    // 会话下沉到本地磁盘：等 sessions.json 读完/迁移完再首屏渲染，避免先闪旧缓存。
+    // 超时后继续用缓存初始化；迟到的磁盘结果由 hydrateSessionsFromStore 负责合并，不会覆盖用户新建的会话。
+    const sessToken = { timedOut: false };
     await Promise.race([
-      hydrateSessionsFromStore(),
-      new Promise((r) => setTimeout(r, 1200)),
+      hydrateSessionsFromStore(sessToken).catch(() => false),
+      new Promise((r) => setTimeout(() => { sessToken.timedOut = true; r(); }, 1200)),
     ]);
     applyProfile();
-    applyTheme(state.cfg.theme);
+    // 初始化阶段只应用主题，不写回配置：此时磁盘权威配置可能还没读完/失败回退缓存，不能抢先覆盖 config.json
+    applyTheme(state.cfg.theme, false);
     applyFont(state.cfg.fontFamily);
     // 先按屏幕宽度收窄侧栏，再应用，避免窄屏首帧被遮罩盖住。
     if (window.innerWidth <= 860) state.cfg.sidebarCollapsed = true;
@@ -4402,6 +4709,7 @@
     if (!state.sessions.length) newSession();
     else { renderSessions(); renderChat(); }
     updateSendBtn();
+    bootDone = true;
     // 主题、字体、侧栏、首屏内容都已落到 DOM → 通知后端亮出窗口（只亮一次；非 Tauri 环境自动跳过）
     notifyReady();
     // DPAPI 自检：Rust 侧 bootstrap 返回 dpapi_ok；密钥存储失败时保存会明确报错

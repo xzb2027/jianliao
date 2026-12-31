@@ -95,7 +95,9 @@ async fn send_request(
 }
 
 fn validate_url(url: &str) -> Result<(), CoreError> {
-    if url.starts_with("https://") || url.starts_with("http://") {
+    // URL 协议名大小写不敏感：HTTPS:// 也应当被接受（reqwest 解析时会自动规范化）
+    let low = url.trim().to_ascii_lowercase();
+    if low.starts_with("https://") || low.starts_with("http://") {
         Ok(())
     } else {
         Err(CoreError::BadUrl("代理仅支持 http/https 地址".into()))
@@ -284,6 +286,7 @@ pub fn http_error_message(status: u16, body: &str) -> String {
         404 => "找不到这个模型或接口，请检查模型名和接口地址".into(),
         408 => "请求超时，请稍后重试".into(),
         409 => "请求冲突，请稍后重试".into(),
+        413 => "请求内容太大，服务商拒绝接收（请减少图片/附件长度或数量）".into(),
         422 => "参数不被接受，请检查模型名或内容格式".into(),
         429 => "请求太频繁或额度用完了（429），请稍等几分钟再试，或检查账户额度/并发限制".into(),
         500 => "AI 服务内部出错，请稍后重试".into(),
@@ -343,6 +346,19 @@ pub fn describe_error(err: &CoreError) -> String {
             }
             if network_like {
                 return "连不上 AI 服务：请检查网络、API 地址是否正确。海外模型还需确认能正常访问外网".into();
+            }
+            // reqwest 的连接/DNS/拒绝连接等底层错误链：翻成可读中文，不把英文错误直接甩给用户
+            if low.contains("error sending request")
+                || low.contains("client error (connect)")
+                || low.contains("dns error")
+                || low.contains("connection refused")
+                || low.contains("tcp connect error")
+                || low.contains("failed to lookup")
+                || low.contains("network is unreachable")
+                || low.contains("no route to host")
+                || low.contains("connection reset")
+            {
+                return "连不上 AI 服务：请检查网络、API 地址和代理设置。海外模型还需确认能正常访问外网".into();
             }
             if low.contains("invalid certificate")
                 || low.contains("certificate verify")

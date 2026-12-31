@@ -1028,6 +1028,22 @@ html, body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragin
 .settings-textarea:focus, .settings-inline-select:focus {
   outline: none; border-color: var(--claude-accent); box-shadow: 0 0 0 2px var(--claude-accent-soft);
 }
+/* 高级采样参数折叠区：普通使用不用直接看到这些偏技术的项 */
+.settings-advanced {
+  margin-top: 16px; padding: 0 10px;
+  border: 1px solid var(--claude-line); border-radius: 9px;
+  background: var(--claude-surface-2);
+}
+.settings-advanced > summary {
+  cursor: pointer; padding: 9px 2px;
+  font-size: 12px; font-weight: 600; color: var(--claude-ink-soft);
+  list-style: none; user-select: none;
+}
+.settings-advanced > summary::-webkit-details-marker { display: none; }
+.settings-advanced > summary::before { content: '▸'; display: inline-block; width: 14px; color: var(--claude-ink-faint); }
+.settings-advanced[open] > summary::before { content: '▾'; }
+.settings-advanced[open] > summary { border-bottom: 1px solid var(--claude-line-soft); margin-bottom: 8px; }
+.settings-advanced .row { padding: 5px 0; }
 .settings-inline-select {
   width: 100%; max-width: 320px; padding: 7px 9px;
   background: var(--claude-surface); color: var(--claude-ink);
@@ -1093,6 +1109,13 @@ html, body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragin
 .mc-grid input:focus, .mc-grid select:focus {
   outline: none; border-color: var(--claude-accent); box-shadow: 0 0 0 2px var(--claude-accent-soft);
 }
+.mc-key-clear {
+  align-self: flex-start; margin-top: 1px; padding: 3px 8px;
+  border: 1px solid var(--claude-line); border-radius: 6px;
+  background: transparent; color: var(--claude-danger);
+  font-family: inherit; font-size: 10.5px; cursor: pointer;
+}
+.mc-key-clear:hover { border-color: var(--claude-danger); background: var(--claude-accent-soft); }
 .mc-models { display: flex; flex-direction: column; gap: 6px; }
 .mc-models-h { font-size: 11px; color: var(--claude-ink-soft); font-weight: 600; }
 .mc-row { display: flex; align-items: center; gap: 8px; }
@@ -1143,8 +1166,21 @@ html, body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragin
 body { font-family: var(--mod-font); -webkit-font-smoothing: antialiased; }
 #app { overflow: hidden; position: relative; }
 
-/* 窄屏专用操作区默认隐藏（桌面顶栏已有完整按钮） */
-.sb-mobile-actions { display: none; }
+/* 会话数据操作统一收在侧栏，顶栏不再堆导出/备份/恢复/清空按钮 */
+.sb-mobile-actions {
+  display: block; flex: none;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--claude-line-soft);
+}
+.sb-mobile-actions .sb-label { padding: 4px 6px 8px; }
+.sb-action-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.sb-action-grid button {
+  padding: 8px 8px; border-radius: 9px; cursor: pointer; font-family: inherit;
+  font-size: 12px; border: 1px solid var(--claude-line);
+  background: var(--claude-surface); color: var(--claude-ink-soft);
+}
+.sb-action-grid button:hover { background: var(--claude-surface-2); }
+.sb-action-grid button.danger { color: var(--claude-danger); }
 
 /* --- 侧栏折叠：用负 margin 滑出，内容不变形，主区自动填充 --- */
 #sidebar {
@@ -2167,3 +2203,36 @@ body { font-family: var(--app-font); }
   font-variant-numeric: tabular-nums;
 }
 .ctx-est.over { color: #e0776b; opacity: .95; }
+
+/* ============================================================
+   31. 思考模式与主界面减法
+   ============================================================ */
+/* 思考模式：自动用中性样式，开启用淡主色；模型不支持/始终开启时锁定 */
+.think-toggle.auto { color: var(--claude-ink-soft); }
+.think-toggle.locked {
+  opacity: .58; cursor: default;
+  background: transparent; color: var(--claude-ink-faint);
+  border-color: var(--claude-line-soft);
+}
+.think-toggle.locked:hover {
+  color: var(--claude-ink-faint); border-color: var(--claude-line-soft);
+}
+.think-toggle.on.locked {
+  opacity: .82;
+  background: var(--claude-accent-soft);
+  color: var(--claude-accent-deep);
+  border-color: transparent;
+}
+.think-toggle.on.locked:hover {
+  background: var(--claude-accent-soft);
+  color: var(--claude-accent-deep);
+  border-color: transparent;
+}
+
+
+/* 上下文提示：接近上限时暖色提醒，超出时红色提醒 */
+.ctx-est.warn { color: #d79a55; opacity: .9; }
+.ctx-est.over { color: #e0776b; opacity: .95; }
+
+/* 会话详情里的累计用量卡片占满一行 */
+.sm-stat-wide { grid-column: 1 / -1; }

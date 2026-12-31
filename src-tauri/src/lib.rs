@@ -10,7 +10,8 @@ const APP_NAME: &str = match option_env!("JL_APP_NAME") {
     None => "简聊",
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +45,8 @@ use window_pos::sane_window_pos;
 // tauri.android.conf.json 覆盖回 visible:true，保持原有行为），窗口创建后先隐藏；
 // 前端把主题/字体/首屏内容落到 DOM 后调用 frontend_ready，这里幂等地 show() 一次
 // （第一帧即成品外观，不再出现 WebView2 白底 → 主题翻色的白屏闪动）。
-// 若前端脚本异常没回调，1.5 秒看门狗兜底 show()，保证不会出现「有进程没窗口」。
+// 若前端脚本异常没回调，3 秒看门狗兜底 show()，保证不会出现「有进程没窗口」。
+// 看门狗必须大于前端启动等待上限（配置 800ms + 会话 1200ms，共 2s），否则会在配置/会话水合完成前提前亮窗。
 
 static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
 static SETUP_DONE: AtomicBool = AtomicBool::new(false);
@@ -52,7 +54,7 @@ static SETUP_DONE: AtomicBool = AtomicBool::new(false);
 static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(target_os = "android"))]
-const WINDOW_SHOW_TIMEOUT_MS: u64 = 1500;
+const WINDOW_SHOW_TIMEOUT_MS: u64 = 3000;
 #[cfg(not(target_os = "android"))]
 const WINDOW_SHOW_POLL_MS: u64 = 50;
 
@@ -104,6 +106,8 @@ fn frontend_ready(app: tauri::AppHandle) {
 
 #[cfg(not(target_os = "android"))]
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_os = "android"))]
+static SAVE_DEBOUNCE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(target_os = "android"))]
 fn save_window_now(win: &tauri::WebviewWindow) {
@@ -164,17 +168,43 @@ fn restore_window_state(win: &tauri::WebviewWindow) -> bool {
     true
 }
 
+/// 单一去抖 worker：拖动/缩放窗口会连续触发几十上百个 Moved/Resized 事件，
+/// 旧实现每个事件都 spawn 一个线程并各自等待 600ms，拖动时线程数暴涨且会同时读取窗口几何。
+/// 现在最多只有一个 worker 存活：每次事件只递增序号，worker 等到序号 600ms 内不再变化才落盘一次。
 #[cfg(not(target_os = "android"))]
 fn save_window_throttled(app: tauri::AppHandle) {
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    if SAVE_DEBOUNCE_RUNNING.swap(true, Ordering::AcqRel) {
+        return; // 已有 worker 在等，它醒来会检查到最新序号
+    }
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        let cur = SAVE_SEQ.load(Ordering::Relaxed);
-        if cur != seq {
-            return; // 有更新的事件排队，本次要被更新的保存取代
-        }
-        if let Some(win) = app.get_webview_window("main") {
-            save_window_now(&win);
+        let mut seen = seq;
+        loop {
+            std::thread::sleep(Duration::from_millis(600));
+            let cur = SAVE_SEQ.load(Ordering::Acquire);
+            if cur != seen {
+                seen = cur;
+                continue; // 期间又有新事件，重新等待 600ms 静默
+            }
+            if let Some(win) = app.get_webview_window("main") {
+                save_window_now(&win);
+            }
+            // 保存本身可能耗时；期间若有新事件（序号变了）则继续等一轮，否则释放标记退出
+            let after = SAVE_SEQ.load(Ordering::Acquire);
+            if after != seen {
+                seen = after;
+                continue;
+            }
+            SAVE_DEBOUNCE_RUNNING.store(false, Ordering::Release);
+            // 释放标记与 incoming 事件存在竞态：若刚释放就有新事件占了标记，由新 worker 负责；
+            // 若新事件已递增序号但还没占标记，这里重新接管继续等待，避免最后一次移动丢失。
+            if SAVE_SEQ.load(Ordering::Acquire) == seen {
+                break;
+            }
+            if SAVE_DEBOUNCE_RUNNING.swap(true, Ordering::AcqRel) {
+                break;
+            }
+            seen = SAVE_SEQ.load(Ordering::Acquire);
         }
     });
 }
@@ -207,57 +237,58 @@ fn ping() -> Result<String, String> {
 
 // ============ key 存储（DPAPI） ============
 
-#[tauri::command]
+// 文件 IO / 系统调用统一放到异步命令线程执行，避免同步命令在主线程做磁盘写入、fsync 和锁等待卡住 UI。
+#[tauri::command(async)]
 fn key_save(provider: String, key: String) -> Result<(), String> {
     keys::key_save(&provider, &key)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn key_get(provider: String) -> Result<String, String> {
     keys::key_get(&provider)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn key_delete(provider: String) -> Result<(), String> {
     keys::key_delete(&provider)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn key_list() -> Result<Vec<String>, String> {
     Ok(keys::key_list())
 }
 
 // ============ 配置读写（atomic_write + 损坏回退） ============
 
-#[tauri::command]
+#[tauri::command(async)]
 fn config_save(name: String, value: serde_json::Value) -> Result<(), String> {
     store::config_save(&name, &value)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn config_load(name: String) -> Result<Option<serde_json::Value>, String> {
     Ok(store::config_load(&name))
 }
 
 // ============ 会话读写（sessions.json；图片/大文件不再塞 localStorage） ============
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sessions_save(value: serde_json::Value) -> Result<(), String> {
     store::config_save("sessions", &value)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sessions_load() -> Result<Option<serde_json::Value>, String> {
     Ok(store::config_load("sessions"))
 }
 
 // 会话分片存储：一会话一文件（data/sessions/<id>.json），避免整份重写与单文件损坏丢全部
-#[tauri::command]
+#[tauri::command(async)]
 fn session_put(id: String, value: serde_json::Value) -> Result<(), String> {
     store::session_put(&id, &value)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn session_delete(id: String) -> Result<(), String> {
     store::session_delete(&id)
 }
@@ -267,9 +298,62 @@ fn sessions_load_all() -> Result<Vec<serde_json::Value>, String> {
     Ok(store::sessions_load_all())
 }
 
+// ============ 导出文件（桌面端保存备份/导出文本到「下载\简聊」，不再走 data: 链接下载） ============
+
+fn sanitize_export_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let mut base = cleaned.trim().trim_matches('.').to_string();
+    if base.is_empty() || base == "." || base == ".." {
+        base = "简聊导出.txt".into();
+    }
+    // 限制总长度（按字符而非字节），保留扩展名
+    if base.chars().count() > 100 {
+        let ext = Path::new(&base).extension().and_then(|s| s.to_str()).map(|s| format!(".{}", s)).unwrap_or_default();
+        let keep = 100usize.saturating_sub(ext.chars().count());
+        let stem: String = Path::new(&base).file_stem().and_then(|s| s.to_str()).unwrap_or("导出").chars().take(keep).collect();
+        base = format!("{}{}", stem, ext);
+    }
+    base
+}
+
+#[tauri::command(async)]
+fn save_export_file(app: tauri::AppHandle, file_name: String, content: String) -> Result<String, String> {
+    let safe_name = sanitize_export_name(&file_name);
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("找不到下载目录：{}", e))?
+        .join("简聊");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{}", e))?;
+    let mut path = dir.join(&safe_name);
+    if path.exists() {
+        let p = Path::new(&safe_name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("简聊导出");
+        let ext = p.extension().and_then(|s| s.to_str()).map(|s| format!(".{}", s)).unwrap_or_default();
+        let mut i = 1u32;
+        loop {
+            let candidate = dir.join(format!("{} ({}){}", stem, i, ext));
+            if !candidate.exists() || i > 9999 {
+                path = candidate;
+                break;
+            }
+            i += 1;
+        }
+    }
+    store::atomic_write(&path, content.as_bytes())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 // ============ 外链（协议白名单：桌面 ShellExecuteW / Android 系统 Intent） ============
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
     if !platform::is_openable(&url) {
         return Err("协议不在白名单（仅 http/https）".into());
@@ -307,8 +391,22 @@ fn list_fonts() -> Result<Vec<String>, String> {
 #[derive(Default)]
 struct StreamInner {
     handles: HashMap<String, AbortHandle>,
-    // 取消命令可能比 stream_proxy 注册先到（例如刚点发送就立刻点停止），先记下来
-    cancelled: HashSet<String>,
+    // 取消命令可能比 stream_proxy 注册先到（例如刚点发送就立刻点停止），先记下来。
+    // 记录时间用于过期清理：迟到的取消最多保留 15 秒，避免只取消不注册的请求长期占用表项。
+    cancelled: HashMap<String, std::time::Instant>,
+}
+
+impl StreamInner {
+    fn prune_cancelled(&mut self) {
+        const CANCEL_TTL: Duration = Duration::from_secs(15);
+        const MAX_CANCELLED: usize = 64;
+        let now = std::time::Instant::now();
+        self.cancelled.retain(|_, t| now.saturating_duration_since(*t) < CANCEL_TTL);
+        while self.cancelled.len() >= MAX_CANCELLED {
+            let Some(oldest) = self.cancelled.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
+            self.cancelled.remove(&oldest);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -345,10 +443,8 @@ async fn run_stream_proxy(
             Ok(())
         }
         Err(e) => {
-            let msg = match e {
-                CoreError::Net(s) => s,
-                other => core_client::describe_error(&other),
-            };
+            // 所有错误（含 Net 连接/DNS 失败）统一走 core 的文案映射，不把英文错误链直接透传给用户
+            let msg = core_client::describe_error(&e);
             let _ = on_chunk.send(format!("\u{1}NET\u{1}{}", msg));
             Ok(())
         }
@@ -368,7 +464,8 @@ async fn stream_proxy(
         abortable(run_stream_proxy(url, headers, body, on_chunk));
     {
         let mut inner = registry.0.lock().map_err(|_| "流式请求注册表不可用".to_string())?;
-        if inner.cancelled.remove(&request_id) {
+        inner.prune_cancelled();
+        if inner.cancelled.remove(&request_id).is_some() {
             return Ok(());
         }
         if let Some(old) = inner.handles.insert(request_id.clone(), abort_handle) {
@@ -385,21 +482,50 @@ async fn stream_proxy(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stream_cancel(request_id: String, registry: tauri::State<'_, StreamRegistry>) -> Result<(), String> {
     if let Ok(mut inner) = registry.0.lock() {
+        inner.prune_cancelled();
         if let Some(h) = inner.handles.remove(&request_id) {
             h.abort();
-        } else if inner.cancelled.len() < 64 {
-            inner.cancelled.insert(request_id);
+        } else {
+            inner.cancelled.insert(request_id, std::time::Instant::now());
         }
     }
     Ok(())
 }
 
-/// 桌面端单实例：已有实例在跑时，把它的窗口提到前台并返回 true（本进程随即退出）。
-/// 简聊原本没有单实例保护，两个实例会抢同一个 WebView2 缓存目录，第二个永远出不来窗口，
-/// 用户看到的就是「双击了没反应」。
+/// 进程级单实例互斥体：命名互斥体在第一个进程退出（句柄随进程关闭）后自动销毁。
+/// 不能用「枚举可见窗口」代替：主窗口初启是隐藏的（visible:false），冷启动阶段第二个实例检测不到第一个，
+/// 会一起抢 WebView2 用户数据目录，表现为「双击没反应 / 窗口出不来」。
+/// 返回 true 表示本进程是唯一实例；false 表示已有实例。成功时故意不关闭句柄，让互斥体随本进程存活。
+#[cfg(windows)]
+fn try_acquire_single_instance() -> bool {
+    use std::sync::atomic::AtomicIsize;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    static MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    let name: Vec<u16> = "Local\\Jianliao_SingleInstance_2027\0".encode_utf16().collect();
+    unsafe {
+        match CreateMutexW(None, windows::Win32::Foundation::BOOL(0), PCWSTR(name.as_ptr())) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    // 拿到的只是已存在互斥体的新句柄，关掉不影响第一个实例的互斥体
+                    let _ = CloseHandle(h);
+                    false
+                } else {
+                    MUTEX_HANDLE.store(h.0 as isize, Ordering::SeqCst);
+                    true
+                }
+            }
+            Err(_) => true, // 创建互斥体失败不应阻止应用启动
+        }
+    }
+}
+
+/// 把已存在实例的窗口提到前台；找到并激活返回 true。
 #[cfg(windows)]
 fn focus_existing_instance() -> bool {
     use std::sync::atomic::{AtomicIsize, Ordering};
@@ -444,10 +570,23 @@ fn focus_existing_instance() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 桌面端单实例：已有实例就把它的窗口提到前台，本进程直接退出
+    // 桌面端单实例：已有实例就等它的窗口显示出来并拉到前台，本进程直接退出。
+    // 第一个实例冷启动阶段窗口是隐藏的，需要重试等待（看门狗 3 秒兜底 + 正常首屏约 1~2 秒），最多等 8 秒。
     #[cfg(windows)]
-    if focus_existing_instance() {
-        return;
+    {
+        if !try_acquire_single_instance() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                if focus_existing_instance() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            return;
+        }
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -518,6 +657,7 @@ pub fn run() {
             session_delete,
             sessions_load_all,
             open_external,
+            save_export_file,
             list_fonts,
             stream_proxy,
             stream_cancel,

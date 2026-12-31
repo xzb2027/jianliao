@@ -1,10 +1,15 @@
 package com.jianlian.chat
 
 import android.content.ContentValues
+import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -15,8 +20,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.io.FileOutputStream
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : TauriActivity() {
+  private var appWebView: WebView? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
@@ -42,6 +54,7 @@ class MainActivity : TauriActivity() {
   // 系统图标同步变深/变浅，避免“浅色主题配白色图标看不见”或深色主题配深色图标。
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    appWebView = webView
     // 首帧底色跟随系统深浅色：避免 WebView 默认白底在页面样式接管前闪一下
     val night = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
       android.content.res.Configuration.UI_MODE_NIGHT_YES
@@ -101,7 +114,91 @@ class MainActivity : TauriActivity() {
         return result.replace('\n', ' ').replace('\r', ' ')
       }
 
+      // API Key 安全存储：AES-256-GCM 加密后放进 SharedPreferences，密钥本体保存在 Android Keystore（不可导出）。
+      // 旧版 Rust 侧 XOR 混淆的 keys.json 由前端首次读取时自动迁移过来并删除旧副本。
+      @JavascriptInterface
+      fun getKey(provider: String): String = cryptoGetKey(provider)
+
+      @JavascriptInterface
+      fun saveKey(provider: String, key: String): String = cryptoSaveKey(provider, key)
+
+      @JavascriptInterface
+      fun deleteKey(provider: String): String = cryptoDeleteKey(provider)
+
       }, "JianlianAndroid")
+  }
+
+  // 系统返回键：先让网页处理（关设置/关弹层/收侧栏/停止生成），网页不处理时才退出 Activity
+  override fun onBackPressed() {
+    val webView = appWebView
+    if (webView == null) {
+      finish()
+      return
+    }
+    webView.evaluateJavascript(
+      "(function(){try{return !!(window.__jianliaoHandleBack && window.__jianliaoHandleBack());}catch(e){return false;}})()"
+    ) { result ->
+      if (result != "true" && !isFinishing && !isDestroyed) {
+        finish()
+      }
+    }
+  }
+
+  private fun keyPrefs(): SharedPreferences =
+    getSharedPreferences("jianliao_secure_keys", Context.MODE_PRIVATE)
+
+  private fun getOrCreateSecretKey(): SecretKey {
+    val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    (ks.getEntry("jianliao_api_keys_v1", null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+    val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+    gen.init(
+      KeyGenParameterSpec.Builder(
+        "jianliao_api_keys_v1",
+        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+      )
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .setKeySize(256)
+        .build()
+    )
+    return gen.generateKey()
+  }
+
+  private fun cryptoSaveKey(provider: String, key: String): String {
+    return try {
+      if (provider.isBlank()) return "ERR|服务标识为空"
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+      val ct = cipher.doFinal(key.toByteArray(Charsets.UTF_8))
+      val stored = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+        Base64.encodeToString(ct, Base64.NO_WRAP)
+      if (keyPrefs().edit().putString(provider, stored).commit()) "OK" else "ERR|写入安全存储失败"
+    } catch (e: Throwable) {
+      "ERR|" + (e.message ?: e.javaClass.simpleName)
+    }
+  }
+
+  private fun cryptoGetKey(provider: String): String {
+    return try {
+      val stored = keyPrefs().getString(provider, null) ?: return ""
+      val idx = stored.indexOf(':')
+      if (idx <= 0) return ""
+      val iv = Base64.decode(stored.substring(0, idx), Base64.NO_WRAP)
+      val ct = Base64.decode(stored.substring(idx + 1), Base64.NO_WRAP)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+      String(cipher.doFinal(ct), Charsets.UTF_8)
+    } catch (e: Throwable) {
+      "" // 解密失败（如换机/系统清空 Keystore）按未保存处理，让用户重新填写
+    }
+  }
+
+  private fun cryptoDeleteKey(provider: String): String {
+    return try {
+      if (keyPrefs().edit().remove(provider).commit()) "OK" else "ERR|删除安全存储失败"
+    } catch (e: Throwable) {
+      "ERR|" + (e.message ?: e.javaClass.simpleName)
+    }
   }
 
   private fun sanitizeFileName(name: String): String {

@@ -125,6 +125,15 @@ fn load_keys() -> KeyStore {
     }
 }
 
+/// 写入前严格读取：密钥文件损坏时宁可报错，也不能当成空库把用户其它已保存的密钥全部覆盖掉
+fn load_keys_for_write() -> Result<KeyStore, String> {
+    match fs::read_to_string(keys_path()) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("密钥文件损坏，已取消写入以免覆盖其它已保存的密钥（{}）", e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KeyStore::default()),
+        Err(e) => Err(format!("读取密钥文件失败：{}", e)),
+    }
+}
+
 fn key_lock_path() -> PathBuf {
     data_dir().join("keys.json.lock")
 }
@@ -135,25 +144,25 @@ pub fn key_save(provider: &str, key: &str) -> Result<(), String> {
         return Err("加密结果为空，已取消保存以免覆盖原密钥".into());
     }
     with_file_lock(&key_lock_path(), || {
-        let mut store = load_keys();
+        let mut store = load_keys_for_write()?;
         store.keys.insert(provider.to_string(), encrypted);
         atomic_write(&keys_path(), &serde_json::to_vec(&store).unwrap())
     })
 }
 
 pub fn key_get(provider: &str) -> Result<String, String> {
-    with_file_lock(&key_lock_path(), || {
-        let store = load_keys();
-        match store.keys.get(provider) {
-            Some(hex) => decrypt(hex),
-            None => Err("not found".into()),
-        }
-    })
+    // 读操作不需要抢写锁：keys.json 由 atomic_write 原子替换，读到的要么是旧完整文件、要么是新完整文件。
+    // 旧实现读一次也创建/删除锁文件，容易和 CLI/后台写锁互相等待（还会拖慢桌面端读完密钥的启动流程）。
+    let store = load_keys();
+    match store.keys.get(provider) {
+        Some(hex) => decrypt(hex),
+        None => Err("not found".into()),
+    }
 }
 
 pub fn key_delete(provider: &str) -> Result<(), String> {
     with_file_lock(&key_lock_path(), || {
-        let mut store = load_keys();
+        let mut store = load_keys_for_write()?;
         store.keys.remove(provider);
         atomic_write(&keys_path(), &serde_json::to_vec(&store).unwrap())
     })
