@@ -40,6 +40,9 @@ Windows 桌面端对话界面（使用隔离配置与匿名演示会话，深色
     - **长期记忆残留清理**：共享 core 与 CLI 的 `Config.memory` 注入已删除（`system_prompt` 不再拼接 `[用户要求你始终记住的设定]`，CLI 不再打印“长期记忆”）；旧 `config.json` 里的 `memory` 字段被静默忽略。
     - **外链协议白名单大小写**：`is_openable` 先转小写再判断（`HTTPS://…` 与前端正则 `/^https?:\/\//i` 一致）。
     - **安卓构建脚本**：`build.ps1 -Android` 在源码树缺 `build.gradle.kts` 时先执行 `cargo tauri android init` 生成 Gradle 工程再改写包名；`strings.xml` 写入应用名不再多套一层双引号。
+12. **流式渲染与截断提示（本次）**：
+    - **流式 Markdown 平滑化**：流式输出改为按顶层节点做最小替换，只重画末尾变化块，并自动补全未闭合的代码围栏，减少长回复时的代码块/表格闪烁和滚动跳动。
+    - **截断识别**：识别 OpenAI 兼容协议的 `finish_reason=length` 与 Anthropic 的 `stop_reason=max_tokens`，明确提示「达到回复上限，回答已截断」并保留「继续」入口；重开软件或切换会话后，已截断回复的提示和继续按钮仍在。
 
 ## 第五批改动（界面减法，2027.1.1）
 

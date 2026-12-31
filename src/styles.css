@@ -886,6 +886,11 @@ html, body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragin
 .think-block.thinking > summary .think-dots::after { content: '…'; animation: think-blink 1.1s steps(4,end) infinite; }
 @keyframes think-blink { 0%{content:''} 25%{content:'·'} 50%{content:'··'} 75%{content:'···'} }
 .think-only-note { color: var(--claude-ink-faint); font-size: 12.5px; }
+.reply-truncated-note {
+  margin-top: 10px; padding: 7px 10px; border-left: 3px solid var(--claude-accent);
+  border-radius: 0 8px 8px 0; background: var(--claude-accent-soft);
+  color: var(--claude-ink-soft); font-size: 12.5px; line-height: 1.6;
+}
 
 /* 消息操作按钮：幽灵化，悬停才显形 */
 .copy-btn, .regen-btn, .edit-btn {

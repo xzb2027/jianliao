@@ -266,6 +266,7 @@
     }
     if (typeof m.provider === 'string' && m.provider) msg.provider = m.provider;
     if (m.interrupted === true) msg.interrupted = true;
+    if (m.truncated === true) msg.truncated = true;
     return msg;
   }
   function normalizeSession(s, keepEmpty, fallbackTitle) {
@@ -1009,6 +1010,64 @@
     // 所有链接新窗口打开 + noopener（安全）
     html = html.replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=');
     return html;
+  }
+
+  // 流式阶段自动补上未闭合的代码围栏，避免代码块一直吞到流末尾、下一段再突然跳出来。
+  function closeOpenCodeFence(text) {
+    const lineRe = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+    let fence = null;
+    const lines = String(text || '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(lineRe);
+      if (!m) continue;
+      const run = m[1];
+      const rest = m[2] || '';
+      if (!fence) {
+        // CommonMark：反引号围栏的 info string 不能包含反引号
+        if (run[0] === '`' && rest.indexOf('`') >= 0) continue;
+        fence = { ch: run[0], len: run.length };
+      } else if (run[0] === fence.ch && run.length >= fence.len && !rest.trim()) {
+        fence = null;
+      }
+    }
+    if (!fence) return String(text || '');
+    return String(text || '') + '\n' + fence.ch.repeat(fence.len);
+  }
+
+  // 流式阶段按顶层节点做最小替换：只重画末尾发生变化的那一块，
+  // 避免每个增量都整段重建 innerHTML 造成代码块/表格闪烁与滚动跳动。
+  function patchStreamingMarkdown(box, text) {
+    const html = renderMarkdown(closeOpenCodeFence(text));
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    const nextNodes = Array.from(tmp.childNodes);
+    let cursor = null;
+    const curAll = Array.from(box.childNodes);
+    for (let i = 0; i < curAll.length; i++) {
+      if (curAll[i].nodeType === 1 && curAll[i].classList && curAll[i].classList.contains('typing-cursor')) {
+        cursor = curAll[i];
+        break;
+      }
+    }
+    if (!cursor) {
+      cursor = document.createElement('span');
+      cursor.className = 'typing-cursor';
+    }
+    const oldNodes = Array.from(box.childNodes).filter((n) => n !== cursor);
+    // 先把光标放回容器末尾，后面的新节点统一插在光标前
+    if (box.lastChild !== cursor) box.appendChild(cursor);
+    const max = Math.max(oldNodes.length, nextNodes.length);
+    for (let i = 0; i < max; i++) {
+      const oldN = oldNodes[i] || null;
+      const newN = nextNodes[i] || null;
+      if (oldN && newN) {
+        if (!oldN.isEqualNode(newN)) box.replaceChild(newN, oldN);
+      } else if (oldN) {
+        if (oldN.parentNode === box) box.removeChild(oldN);
+      } else if (newN) {
+        box.insertBefore(newN, cursor);
+      }
+    }
   }
 
   // ---------- 会话管理 ----------
@@ -2159,6 +2218,10 @@
     indexed.slice(start).forEach(({ m, i }) => {
       const { wrap } = mkMsg(m.role, m.content, false, i, m.thinking || '', m.attachments || [], m.thinkingSeconds);
       if (m.usage) renderUsageLine(wrap, m.usage);
+      if (m.role === 'assistant' && m.truncated) {
+        const b = wrap.querySelector('.bubble');
+        if (b) b.insertAdjacentHTML('beforeend', '<div class="reply-truncated-note">达到回复上限，回答已截断。可点「继续」接着写，或在设置里调高「回复上限」。</div>');
+      }
       // 上次是被中断/空响应收尾的：重启或重绘后仍然能点「继续」接着写
       if (m.role === 'assistant' && m.interrupted && wrap._addContinue) wrap._addContinue(i);
       box.appendChild(wrap);
@@ -2617,7 +2680,13 @@
     };
   }
 
-  // 从一条 SSE data 里取出增量：返回 { text, reasoning, usage }
+  // 统一的结束原因：OpenAI 兼容协议叫 length，Anthropic 叫 max_tokens，都表示达到输出上限被截断
+  function normalizeFinishReason(r) {
+    const s = String(r || '').toLowerCase();
+    if (s === 'length' || s === 'max_tokens') return 'length';
+    return s;
+  }
+  // 从一条 SSE data 里取出增量：返回 { text, reasoning, usage, finishReason }
   // usage 是服务商给的用量：add=false 表示覆盖（OpenAI 一次给全量；Anthropic 的 input 只给一次，
   // message_delta 里的 output_tokens 也是这条消息累计到当前的输出总量，不是增量，必须覆盖而不是累加）
   function extractDelta(obj, api) {
@@ -2630,8 +2699,14 @@
           + (Number(mu.cache_read_input_tokens) || 0);
         return { text: '', reasoning: '', usage: { input: inputTotal, add: false } };
       }
-      if (obj.type === 'message_delta' && obj.usage && typeof obj.usage.output_tokens === 'number') {
-        return { text: '', reasoning: '', usage: { output: obj.usage.output_tokens, add: false } };
+      if (obj.type === 'message_delta') {
+        const out = { text: '', reasoning: '' };
+        if (obj.usage && typeof obj.usage.output_tokens === 'number') {
+          out.usage = { output: obj.usage.output_tokens, add: false };
+        }
+        const sr = obj.delta && obj.delta.stop_reason;
+        if (sr) out.finishReason = normalizeFinishReason(sr);
+        if (out.usage || out.finishReason) return out;
       }
       // Anthropic: text_delta -> 正文；thinking_delta -> 思考过程
       if (obj.type === 'content_block_delta' && obj.delta) {
@@ -2647,13 +2722,15 @@
     if (!reasoning && Array.isArray(d.reasoning_details)) {
       reasoning = d.reasoning_details.map((x) => (x && (x.text || x.summary)) || '').join('');
     }
-    return {
+    const out = {
       text: typeof d.content === 'string' ? d.content : '',
       reasoning: typeof reasoning === 'string' ? reasoning : '',
       usage: (obj.usage && typeof obj.usage.prompt_tokens === 'number')
         ? { input: obj.usage.prompt_tokens, output: obj.usage.completion_tokens || 0, add: false }
         : null,
     };
+    if (ch && ch.finish_reason) out.finishReason = normalizeFinishReason(ch.finish_reason);
+    return out;
   }
 
   // 取当前配置 + 实时密钥，缺项则弹设置并返回 null
@@ -2685,6 +2762,9 @@
     // 本轮真实用量：优先用服务商在流里返回的 usage，拿不到时由调用方按字数估算
     const used = { input: 0, output: 0 };
     let lastPaint = 0;
+    let lastPaintedRaw = null;
+    let finishReason = '';
+    let truncated = false;
     // 思考区：默认只显示“正在思考…”一行，用户点开才看过程；结束后折叠为“已完成思考 · N 秒”
     const finishThink = (doneLabel) => {
       if (!reasoning || thinkDone) return;
@@ -2774,6 +2854,10 @@
           if (typeof delta.usage.output === 'number') used.output = delta.usage.output;
         }
       }
+      if (delta.finishReason) {
+        finishReason = delta.finishReason;
+        if (finishReason === 'length') truncated = true;
+      }
       // 思考增量：lazy 创建思考区并实时累积
       if (delta.reasoning) {
         if (!thinkStarted) thinkStarted = performance.now();
@@ -2795,13 +2879,15 @@
         // 正文开始输出：思考动画结束；若用户没手动动过思考区，则自动收起，让正文成为焦点
         if (!reply && reasoning && aiWrap._think) settleThink(true);
         reply += delta.text;
-        aiWrap._rawText = stripMemTags(reply);
+        const rawNow = stripMemTags(prefix + reply);
+        aiWrap._rawText = rawNow;
         const now = performance.now();
         // 长回复时整段重渲染 markdown 是 O(n²)，高频刷新会明显吃 CPU、拖动滚动条也发涩，
         // 所以按长度放宽刷新间隔：短文 16ms（跟手），长文 120ms（够顺滑又不烧 CPU）。
-        const paintGap = reply.length > 4000 ? 120 : 16;
-        if (now - lastPaint > paintGap) {
-          aiBubble.innerHTML = renderMarkdown(stripMemTags(prefix + reply)) + '<span class="typing-cursor"></span>';
+        const paintGap = rawNow.length > 4000 ? 120 : 16;
+        if (rawNow !== lastPaintedRaw && now - lastPaint > paintGap) {
+          patchStreamingMarkdown(aiBubble, rawNow);
+          lastPaintedRaw = rawNow;
           scrollBottom(false);
           lastPaint = now;
         }
@@ -2934,6 +3020,8 @@
           // 已上屏内容、用户主动停止、确定性错误、重试用尽 → 都交给外层统一收尾
           if (flags.manualStop || flags.timedOut || reply || reasoning || attempt >= MAX_ATTEMPTS || !isRetryable(e)) throw e;
           buf = '';   // 丢掉上次尝试残留的半行 SSE，别拼进下一次解析
+          finishReason = '';
+          truncated = false;
           aiBubble.innerHTML = '<span class="retry-note">第 ' + attempt + '/' + (MAX_ATTEMPTS - 1) + ' 次重连（' + escapeHtml(describeError(e)) + '）</span>';
           scrollBottom(true);
           await new Promise((r) => setTimeout(r, 700 * attempt * attempt));   // 700ms → 2.8s
@@ -2945,17 +3033,33 @@
       if (flags.manualStop || flags.timedOut) return finishStopped();
       if (reasoning) paintThink();
       settleThink(true);
+      const shownText = stripMemTags(prefix + reply);
+      const cutByLimit = truncated || finishReason === 'length';
+      const truncNote = '达到回复上限，回答已截断。可点「继续」接着写，或在设置里调高「回复上限」。';
       if (reply || prefix) {
-        aiBubble.innerHTML = renderMarkdown(stripMemTags(prefix + reply));
+        aiBubble.innerHTML = renderMarkdown(shownText);
+        if (cutByLimit) aiBubble.insertAdjacentHTML('beforeend', '<div class="reply-truncated-note">' + truncNote + '</div>');
       } else if (reasoning) {
-        aiBubble.innerHTML = '<span class="think-only-note">（模型只返回了思考过程，没有生成正文。可重新生成，或关闭思考模式后重试）</span>';
+        aiBubble.innerHTML = cutByLimit
+          ? '<span class="think-only-note">（思考过程已达到回复上限，尚未生成正文。可点「继续」接着写，或在设置里调高「回复上限」）</span>'
+          : '<span class="think-only-note">（模型只返回了思考过程，没有生成正文。可重新生成，或关闭思考模式后重试）</span>';
       } else {
         // 流正常打开却一个字都没收到：不能静默留一个空气泡，用户会以为软件坏了
-        aiBubble.innerHTML = '<span class="think-only-note">（服务端没有返回任何内容：可能流被提前断开或模型空响应，可重新生成再试一次）</span>';
-        addSysMsg('本次请求没有拿到回复内容', true);
+        aiBubble.innerHTML = cutByLimit
+          ? '<span class="think-only-note">（已达到回复上限，但没有返回内容。可点「继续」重试，或在设置里调高「回复上限」）</span>'
+          : '<span class="think-only-note">（服务端没有返回任何内容：可能流被提前断开或模型空响应，可重新生成再试一次）</span>';
+        if (!cutByLimit) addSysMsg('本次请求没有拿到回复内容', true);
       }
-      aiWrap._rawText = stripMemTags(prefix + reply);
-      return { ok: !!(reply || reasoning), reply, reasoning, stopReason: (reply || reasoning) ? '' : 'empty', usage: used, thinkingSeconds: thinkSeconds };
+      aiWrap._rawText = shownText;
+      if (cutByLimit) toast('回答达到回复上限，已截断；可点「继续」接着写', 3800);
+      return {
+        ok: !cutByLimit && !!(reply || reasoning),
+        reply,
+        reasoning,
+        stopReason: cutByLimit ? 'length' : ((reply || reasoning) ? '' : 'empty'),
+        usage: used,
+        thinkingSeconds: thinkSeconds,
+      };
     } catch (e) {
       if (reasoning) paintThink();
       settleThink(true, '思考已停止');
@@ -3199,6 +3303,8 @@
       // 续写之后仍然可能被打断，留一个可继续的入口；真写完了就把按钮收掉
       if (aiWrap._addContinue) aiWrap._addContinue(opts.appendIdx);
       // 标记是否还处于「没写完」状态：成功续上就清掉，下次打开也还能继续
+      if (res.stopReason === 'length') target.truncated = true;
+      else if (res.ok) delete target.truncated;
       if (res.ok) {
         delete target.interrupted;
         if (aiWrap._contBtn) { aiWrap._contBtn.remove(); aiWrap._contBtn = null; aiWrap._hasContinue = false; }
@@ -3209,6 +3315,7 @@
       const msg = { role: 'assistant', content: res.reply || '', provider: state.cfg.provider };
       if (res.reasoning) msg.thinking = res.reasoning;
       if (res.thinkingSeconds) msg.thinkingSeconds = res.thinkingSeconds;
+      if (res.stopReason === 'length') msg.truncated = true;
       // 用量：服务商给了真值就存真值，没给就按字数估算并打 est 标记
       const uu = res.usage || { input: 0, output: 0 };
       const estIn = requestEstIn;
