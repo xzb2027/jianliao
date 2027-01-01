@@ -171,6 +171,13 @@ $relDir = Join-Path $CargoTarget 'x86_64-pc-windows-gnu\release'
 $exePath = Join-Path $relDir 'jianlian.exe'
 if (-not (Test-Path -LiteralPath $exePath)) { Fail "未找到编译产物：$exePath" }
 
+# ---------------- 4b. 编译命令行版（CLI） ----------------
+Step '编译命令行版'
+& $cargo build --release --manifest-path (Join-Path $StageSrc 'Cargo.toml') -p jianlian-cli --target x86_64-pc-windows-gnu
+if ($LASTEXITCODE -ne 0) { Fail 'CLI release 编译失败' }
+$cliExePath = Join-Path $relDir 'jianlian-cli.exe'
+if (-not (Test-Path -LiteralPath $cliExePath)) { Fail "未找到 CLI 编译产物：$cliExePath" }
+
 # ---------------- 5. 整理绿色版 ----------------
 Step '整理绿色版'
 $distDir = Join-Path $Root 'dist'
@@ -185,6 +192,11 @@ $portableZip = Join-Path $distDir "简聊_v${Version}${AppSuffix}_绿色版.zip"
 if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
 Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath $portableZip -CompressionLevel Optimal
 Info "绿色版：$portableZip"
+
+$cliZip = Join-Path $distDir "JianliaoCLI_v${Version}_Windows_x64.zip"
+if (Test-Path -LiteralPath $cliZip) { Remove-Item -LiteralPath $cliZip -Force }
+Compress-Archive -Path $cliExePath -DestinationPath $cliZip -CompressionLevel Optimal
+Info "命令行版：$cliZip"
 
 # ---------------- 6. 生成 Windows 安装包 ----------------
 if (-not $NoInstaller) {

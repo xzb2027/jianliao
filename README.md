@@ -2,7 +2,7 @@
 
 > 轻量、配置和会话都保存在本机的 Windows / Android AI 对话助手。
 
-**[下载最新版](https://github.com/xzb2027/jianliao/releases/latest)** · Windows 安装包 `Jianliao_v2027.1.2_Setup.exe` / 绿色版 `Jianliao_v2027.1.2_Portable.zip` / Android `Jianliao_v2027.1.2_Android.apk`
+**[下载最新版](https://github.com/xzb2027/jianliao/releases/latest)** · Windows 安装包 `Jianliao_v2027.1.2_Setup.exe` / 绿色版 `Jianliao_v2027.1.2_Portable.zip` / Android `Jianliao_v2027.1.2_Android.apk` / CLI `JianliaoCLI_v2027.1.2_Windows_x64.zip`
 
 - **平台**：Windows 10/11 x64 · Android（arm64-v8a）
 - **Windows 签名**：当前 Windows 产物未做 Authenticode 代码签名，SmartScreen 可能提示未知发布者。
@@ -30,6 +30,30 @@
 2. 打开应用，在设置中填写服务商 API 地址、密钥和模型名称。
 3. 新建会话开始聊天；如需导出或备份，从左侧栏的「会话数据」进入。
 
+## 命令行版（CLI）
+
+Windows 发布附件提供 `JianliaoCLI_v2027.1.2_Windows_x64.zip`，解压后运行 `jianlian-cli.exe`。CLI 与桌面端共用模型配置（`config.json`）和 DPAPI 加密保存的 API Key（`keys.json`）。
+
+```powershell
+# 单轮提问（省略问题文本时从 stdin 读取，支持管道）
+jianlian-cli.exe ask "用一句话介绍简聊"
+jianlian-cli.exe ask -c "继续展开"
+jianlian-cli.exe ask --no-stream -q "只输出正文"
+
+# 交互式多轮对话
+jianlian-cli.exe chat
+
+# 查看模型与配置
+jianlian-cli.exe models
+jianlian-cli.exe config show
+jianlian-cli.exe config set-key custom:xxxx
+
+# 管道输入
+Get-Content .\note.md | jianlian-cli.exe ask -q "总结要点"
+```
+
+常用选项：`-m/--model` 指定模型，`-p/--provider` 指定提供商，`--json` 输出结构化结果，`--session <名称>` 使用命名会话，`-c/--continue` 续接上一次 CLI 会话。
+
 ## 目录说明
 
 | 路径 | 说明 |
@@ -37,6 +61,7 @@
 | `src/` | 前端成品：`index.html`、`theme-boot.js`、`app.js`、`styles.css` |
 | `src-tauri/` | Rust 后端、Tauri 配置、Windows 安装脚本与安卓工程 `gen/android/` |
 | `src-tauri/crates/core/` | 请求构造、SSE 解析、配置存储、流式客户端等共享核心（32 项单元测试） |
+| `src-tauri/crates/cli/` | 命令行版 `jianlian-cli`，复用桌面端配置、密钥与共享核心 |
 | `assets/` | 正式桌面图标（与 `src-tauri/icons/` 保持一致） |
 | `tools/` | 打包辅助脚本 |
 | `docs/` | 历史更新记录与界面预览图 |
