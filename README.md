@@ -2,7 +2,7 @@
 
 > 轻量、配置和会话都保存在本机的 Windows / Android AI 对话助手。
 
-**[下载最新版](https://github.com/xzb2027/jianliao/releases/latest)** · Windows 安装包 `Jianliao_v2027.1.1_Setup.exe` / 绿色版 `Jianliao_v2027.1.1_Portable.zip` / Android `Jianliao_v2027.1.1_Android.apk`
+**[下载最新版](https://github.com/xzb2027/jianliao/releases/latest)** · Windows 安装包 `Jianliao_v2027.1.2_Setup.exe` / 绿色版 `Jianliao_v2027.1.2_Portable.zip` / Android `Jianliao_v2027.1.2_Android.apk`
 
 - **平台**：Windows 10/11 x64 · Android（arm64-v8a）
 - **技术栈**：Tauri 2 + Rust + 原生 HTML/CSS/JS
@@ -51,12 +51,21 @@
 
 ## 安卓说明
 
-- 单版本「简聊」：包名 `com.jianlian.chat`，应用名「简聊」→ `dist/简聊_v2027.1.1_安卓版.apk`
-- 版本名：`2027.1.1`；`versionCode` 为 `2027001201`（写在 `src-tauri/tauri.conf.json` 的 `bundle.android.versionCode`，大于旧版 2027.1.4 的 `2027001004`，可覆盖安装）
+- 单版本「简聊」：包名 `com.jianlian.chat`，应用名「简聊」→ `dist/简聊_v2027.1.2_安卓版.apk`
+- 版本名：`2027.1.2`；`versionCode` 为 `2027001202`（写在 `src-tauri/tauri.conf.json` 的 `bundle.android.versionCode`，大于上一版 `2027001201`，可覆盖安装）
 - 原双版本（基础版 / 陪伴版）已合并，旧陪伴版包名 `com.jianlian.chat.companion` 不再产出
 - 安卓包单独放在交付目录 `安卓包/` 文件夹；构建方式见 `编译指南.md` 第五节
 
-## 更新记录（v2027.1.1）
+## 更新记录（v2027.1.2）
+
+### v2027.1.2
+
+- **流畅性**：流式输出去掉每 token 全文扫描、Markdown 直出 DOM 片段并按渲染耗时自适应节流；输入框/上下文估算合并到每帧；会话切换不再重建侧栏或写盘，保存按轻量特征只序列化变化会话。
+- **深度聊天**：默认上下文预算升级为 32000 tokens / 80 条消息（旧默认 8000/40 自动迁移，自定义值保留）；上下文指示按实际发送窗口估算并支持点按查看详情；压缩上下文改为静默流式、限制摘要输出、增加主界面进度横幅与取消按钮。
+- **界面减法**：AI 正文去卡片铺开、操作按钮悬停显示；顶栏只留侧栏/会话标题/模型/新建；侧栏工具收进「⋯」菜单；手机端输入区收进「＋附件」菜单并加深表格横向滚动容器。
+- **版本**：Windows / Android 统一为 `2027.1.2`，Android `versionCode` 升至 `2027001202`。
+
+## 历史更新记录（v2027.1.1）
 
 ### 第四批改动（2027.1.1）
 

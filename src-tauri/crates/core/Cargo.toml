@@ -1,6 +1,6 @@
 [package]
 name = "jianlian-core"
-version = "2027.1.1"
+version = "2027.1.2"
 description = "简聊共享核心：配置、请求构造、SSE 解析、DPAPI 密钥与流式客户端（不依赖 Tauri）"
 edition = "2021"
 

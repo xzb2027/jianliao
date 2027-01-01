@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "jianlian"
-version = "2027.1.1"
+version = "2027.1.2"
 dependencies = [
  "futures-util",
  "jianlian-core",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "jianlian-cli"
-version = "2027.1.1"
+version = "2027.1.2"
 dependencies = [
  "clap",
  "jianlian-core",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "jianlian-core"
-version = "2027.1.1"
+version = "2027.1.2"
 dependencies = [
  "futures-util",
  "regex",

@@ -1,6 +1,6 @@
 ; 简聊 NSIS 安装脚本
 !define APP_NAME "简聊"
-!define APP_VERSION "2027.1.1"
+!define APP_VERSION "2027.1.2"
 !define APP_EXE "简聊.exe"
 !define SRC_EXE "jianlian.exe"
 !define APP_PUBLISHER "简聊"

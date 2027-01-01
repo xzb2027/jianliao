@@ -1,6 +1,6 @@
 [package]
 name = "jianlian-cli"
-version = "2027.1.1"
+version = "2027.1.2"
 description = "简聊 CLI —— 与桌面端共用模型、配置与 DPAPI 密钥"
 edition = "2021"
 

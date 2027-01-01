@@ -1,6 +1,6 @@
 [package]
 name = "jianlian"
-version = "2027.1.1"
+version = "2027.1.2"
 description = "简聊 轻量级 AI 对话助手"
 authors = [""]
 edition = "2021"
