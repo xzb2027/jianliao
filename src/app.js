@@ -80,17 +80,17 @@
   const CUSTOM_PREFIX = 'custom:';          // 自定义模型在 providers 表里的 id 前缀，避免与预设 key 冲突
 
   // 发给 AI 的历史消息上限默认值（本地 s.messages 始终完整保存，只在这里截断后再发）
-  // 一条 user + 一条 assistant 算一轮，40 条约等于最近 20 轮；实际值可在设置 → 对话里调整
+  // 一条 user + 一条 assistant 算一轮，实际值可在设置 → 对话里调整
   // 注意：后端 crates/core/src/request.rs 的 MAX_SEND_MSGS 是 CLI 用的固定值，GUI 以配置为准
-  const MAX_SEND_MSGS = 40;
+  const MAX_SEND_MSGS = 200;
   // 采样参数默认值（设置 → 对话里可调，缺省时与旧版行为完全一致）
   const DEFAULT_TEMPERATURE = 0.7;
   const DEFAULT_MAX_TOKENS = 8192;
-  // 深度聊天默认预算：旧默认 8000 tokens / 40 条在长对话里很快就会丢历史或显示“上下文超出”。
-  // 32K 预算 + 最近 80 条覆盖主流 64K/128K 模型的常规深度对话；模型窗口较小可在设置里调低。
-  const DEFAULT_SEND_MSGS = 80;
-  const DEFAULT_CTX_TOKENS = 32000;
-  const CTX_SETTINGS_REV = 2;
+  // 深度聊天默认预算：旧默认 32K/80 条会过早裁剪历史；默认按主流 128K 模型的安全线设为 128K tokens，
+  // 最近 200 条；设置里提供 300K/600K/1M/2M 预设，模型窗口更大时可直接选，报上下文超限时调小。
+  const DEFAULT_SEND_MSGS = 200;
+  const DEFAULT_CTX_TOKENS = 128000;
+  const CTX_SETTINGS_REV = 3;
   // 上下文压缩：把较早的消息交给 AI 总结成摘要；最近 10 条保持原文发送
   const COMPACT_KEEP_MSGS = 10;
   const COMPACT_MIN_MSGS = 12;
@@ -380,13 +380,19 @@
       return Math.min(hi, Math.max(lo, n));
     };
     state.cfg.temperature = numOr(c.temperature, DEFAULT_TEMPERATURE, 0, 2);
-    state.cfg.maxSendMsgs = Math.round(numOr(c.maxSendMsgs, DEFAULT_SEND_MSGS, 4, 200));
-    state.cfg.ctxTokens = Math.round(numOr(c.ctxTokens, DEFAULT_CTX_TOKENS, 1000, 200000));
-    // 一次性迁移旧默认值：旧版默认保存的是 8000 tokens / 40 条，不升级的话改常量对老用户无效。
-    // 只替换恰好等于旧默认的值，用户自己改过的数字保持不动。
-    if (c.ctxBudgetRev !== CTX_SETTINGS_REV) {
-      if (Number(c.ctxTokens) === 8000) state.cfg.ctxTokens = DEFAULT_CTX_TOKENS;
-      if (Number(c.maxSendMsgs) === 40) state.cfg.maxSendMsgs = DEFAULT_SEND_MSGS;
+    state.cfg.maxSendMsgs = Math.round(numOr(c.maxSendMsgs, DEFAULT_SEND_MSGS, 4, 500));
+    state.cfg.ctxTokens = Math.round(numOr(c.ctxTokens, DEFAULT_CTX_TOKENS, 1000, 2000000));
+    // 一次性迁移旧默认值：v1 默认 8000 tokens / 40 条、v2 默认 32000 tokens / 80 条，
+    // 不升级的话改常量对老用户无效。只替换恰好等于上一版默认的值，用户自己改过的数字保持不动。
+    const prevBudgetRev = Number(c.ctxBudgetRev) || 0;
+    if (prevBudgetRev < CTX_SETTINGS_REV) {
+      if (prevBudgetRev < 2) {
+        if (Number(c.ctxTokens) === 8000) state.cfg.ctxTokens = DEFAULT_CTX_TOKENS;
+        if (Number(c.maxSendMsgs) === 40) state.cfg.maxSendMsgs = DEFAULT_SEND_MSGS;
+      } else {
+        if (Number(c.ctxTokens) === 32000) state.cfg.ctxTokens = DEFAULT_CTX_TOKENS;
+        if (Number(c.maxSendMsgs) === 80) state.cfg.maxSendMsgs = DEFAULT_SEND_MSGS;
+      }
     }
     state.cfg.ctxBudgetRev = CTX_SETTINGS_REV;
     state.cfg.maxTokens = Math.round(numOr(c.maxTokens, DEFAULT_MAX_TOKENS, 256, 65536));
@@ -2696,7 +2702,7 @@
   }
   function cfgSendLimit() {
     const n = Number(state.cfg.maxSendMsgs);
-    return Number.isFinite(n) ? Math.min(200, Math.max(4, Math.round(n))) : DEFAULT_SEND_MSGS;
+    return Number.isFinite(n) ? Math.min(500, Math.max(4, Math.round(n))) : DEFAULT_SEND_MSGS;
   }
 
   // ---------- token 用量与上下文预算 ----------
@@ -2749,7 +2755,7 @@
   function cfgCtxTokens() {
     const n = Number(state.cfg.ctxTokens);
     if (!Number.isFinite(n)) return DEFAULT_CTX_TOKENS;
-    return Math.min(200000, Math.max(1000, Math.round(n)));
+    return Math.min(2000000, Math.max(1000, Math.round(n)));
   }
   // 按当前设置选出「这次真正会发给模型」的消息窗口：摘要在前 + 最近条数 + token 预算裁剪。
   // 发送（callAI）和右下角上下文指示共用同一份逻辑，避免指示器把整个历史都算进去导致误报“上下文超出”。
@@ -4645,8 +4651,8 @@
       return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d;
     };
     state.cfg.temperature = Math.round(readNum('set-temp', DEFAULT_TEMPERATURE, 0, 2) * 100) / 100;
-    state.cfg.maxSendMsgs = Math.round(readNum('set-send-limit', DEFAULT_SEND_MSGS, 4, 200));
-    state.cfg.ctxTokens = Math.round(readNum('set-ctx-tokens', DEFAULT_CTX_TOKENS, 1000, 200000));
+    state.cfg.maxSendMsgs = Math.round(readNum('set-send-limit', DEFAULT_SEND_MSGS, 4, 500));
+    state.cfg.ctxTokens = Math.round(readNum('set-ctx-tokens', DEFAULT_CTX_TOKENS, 1000, 2000000));
     state.cfg.ctxBudgetRev = CTX_SETTINGS_REV;
     state.cfg.maxTokens = Math.round(readNum('set-max-tokens', DEFAULT_MAX_TOKENS, 256, 65536));
     syncLegacyThinkingFields();

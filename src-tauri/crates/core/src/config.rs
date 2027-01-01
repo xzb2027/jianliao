@@ -98,7 +98,7 @@ impl Default for Config {
             thinking: false,
             thinking_enabled: false,
             temperature: 0.7,
-            max_send_msgs: 40,
+            max_send_msgs: 200,
             max_tokens: 8192,
         }
     }
@@ -147,7 +147,7 @@ impl Config {
         } else {
             0.7
         };
-        self.max_send_msgs = self.max_send_msgs.clamp(4, 200);
+        self.max_send_msgs = self.max_send_msgs.clamp(4, 500);
         self.max_tokens = self.max_tokens.clamp(256, 65536);
         // 当前 provider 合法性：预设 key，或任一存在的自定义 id（含旧版 "custom"）
         let cur = self.provider.clone();
