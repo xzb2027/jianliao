@@ -86,7 +86,11 @@
   // 采样参数默认值（设置 → 对话里可调，缺省时与旧版行为完全一致）
   const DEFAULT_TEMPERATURE = 0.7;
   const DEFAULT_MAX_TOKENS = 8192;
-  const DEFAULT_SEND_MSGS = 40;
+  // 深度聊天默认预算：旧默认 8000 tokens / 40 条在长对话里很快就会丢历史或显示“上下文超出”。
+  // 32K 预算 + 最近 80 条覆盖主流 64K/128K 模型的常规深度对话；模型窗口较小可在设置里调低。
+  const DEFAULT_SEND_MSGS = 80;
+  const DEFAULT_CTX_TOKENS = 32000;
+  const CTX_SETTINGS_REV = 2;
   // 上下文压缩：把较早的消息交给 AI 总结成摘要；最近 10 条保持原文发送
   const COMPACT_KEEP_MSGS = 10;
   const COMPACT_MIN_MSGS = 12;
@@ -134,7 +138,8 @@
       edgeGlow: true,          // 输入框 / 发送键呼吸边缘光（默认开启，设置 → 外观里可关闭）
       temperature: DEFAULT_TEMPERATURE, // 采样温度（0~2）
       maxSendMsgs: DEFAULT_SEND_MSGS,   // 每次发给 AI 的历史消息条数上限
-      ctxTokens: 8000,                  // 上下文预算：发出去的内容最多多少 token（不含回复）
+      ctxTokens: DEFAULT_CTX_TOKENS,    // 上下文预算：发出去的内容最多多少 token（不含回复）
+      ctxBudgetRev: CTX_SETTINGS_REV,   // 默认预算迁移版本（旧版 8000/40 自动升级，保留用户自定义值）
       maxTokens: DEFAULT_MAX_TOKENS,    // Anthropic 协议的 max_tokens（其余协议不传）
     },
     sessions: [],          // [{id, title, messages:[{role, content}], ts}]
@@ -376,7 +381,14 @@
     };
     state.cfg.temperature = numOr(c.temperature, DEFAULT_TEMPERATURE, 0, 2);
     state.cfg.maxSendMsgs = Math.round(numOr(c.maxSendMsgs, DEFAULT_SEND_MSGS, 4, 200));
-    state.cfg.ctxTokens = Math.round(numOr(c.ctxTokens, 8000, 1000, 200000));
+    state.cfg.ctxTokens = Math.round(numOr(c.ctxTokens, DEFAULT_CTX_TOKENS, 1000, 200000));
+    // 一次性迁移旧默认值：旧版默认保存的是 8000 tokens / 40 条，不升级的话改常量对老用户无效。
+    // 只替换恰好等于旧默认的值，用户自己改过的数字保持不动。
+    if (c.ctxBudgetRev !== CTX_SETTINGS_REV) {
+      if (Number(c.ctxTokens) === 8000) state.cfg.ctxTokens = DEFAULT_CTX_TOKENS;
+      if (Number(c.maxSendMsgs) === 40) state.cfg.maxSendMsgs = DEFAULT_SEND_MSGS;
+    }
+    state.cfg.ctxBudgetRev = CTX_SETTINGS_REV;
     state.cfg.maxTokens = Math.round(numOr(c.maxTokens, DEFAULT_MAX_TOKENS, 256, 65536));
     // 旧版花费统计字段 c.spend 不再读取（计价功能已删除），下次保存配置时自然清理
     // 移动端（窄屏）首次进入默认收起侧栏，避免浮层盖住聊天区；用户切换过则记住偏好
@@ -2425,7 +2437,8 @@
         : (state.compacting ? '正在压缩上下文…' : (state.preparing ? '请稍候…' : '发送'));
       btn.classList.remove('stopping');
     }
-    $('input').disabled = state.generating || !!state.compacting;
+    // 压缩上下文期间仍允许继续把下一句打完（发送按钮禁用，回车也会被 sendMessage 拦截）
+    $('input').disabled = state.generating;
     updateAttachButtons();
     // generating 的每次变化都会经过这里 → 顺带刷新边缘光（空闲常亮 → 回答中呼吸 → 结束回空闲）
     updateEdgeGlow();
@@ -2651,7 +2664,6 @@
   }
 
   // ---------- token 用量与上下文预算 ----------
-  const DEFAULT_CTX_TOKENS = 8000;
   // 粗估：中文/全角按 1 token、ASCII 按约 3 字符 1 token。只用于"发之前估一下"和裁剪历史；
   // 真实数值以服务商返回的 usage 为准，两边分开展示（估算值前面带「≈」）
   function estimateTokens(text) {
@@ -2703,6 +2715,46 @@
     if (!Number.isFinite(n)) return DEFAULT_CTX_TOKENS;
     return Math.min(200000, Math.max(1000, Math.round(n)));
   }
+  // 按当前设置选出「这次真正会发给模型」的消息窗口：摘要在前 + 最近条数 + token 预算裁剪。
+  // 发送（callAI）和右下角上下文指示共用同一份逻辑，避免指示器把整个历史都算进去导致误报“上下文超出”。
+  function buildSendContext(s, caps) {
+    const filtered = (s && Array.isArray(s.messages) ? s.messages : []).filter((m) => m && m.role !== 'system');
+    const covered = s && s.contextSummary ? Math.min(s.contextSummaryCount || 0, filtered.length) : 0;
+    const summaryMsgs = [];
+    let recentAll;
+    if (s && s.contextSummary && covered > 0) {
+      summaryMsgs.push(
+        { role: 'user', content: '【更早对话摘要，仅供你了解上下文】\n' + s.contextSummary },
+        { role: 'assistant', content: '已了解上述摘要。' }
+      );
+      recentAll = filtered.slice(covered).map((m) => prepareMessageForModel(m, caps));
+      if (recentAll[0] && recentAll[0].role === 'assistant') recentAll = recentAll.slice(1);
+    } else {
+      recentAll = filtered.map((m) => prepareMessageForModel(m, caps));
+    }
+    const limit = cfgSendLimit();
+    const maxRecent = Math.max(1, limit - summaryMsgs.length);
+    let recent = recentAll;
+    if (recent.length > maxRecent) {
+      recent = recent.slice(-maxRecent);
+      if (recent[0] && recent[0].role === 'assistant') recent = recent.slice(1);
+    }
+    const budget = cfgCtxTokens();
+    let acc = estimateTokens(systemPrompt()) + summaryMsgs.reduce((n, m) => n + estimateMessageTokens(m), 0);
+    const kept = [];
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const t = estimateMessageTokens(recent[i]);
+      if (kept.length && acc + t > budget) break;
+      kept.unshift(recent[i]);
+      acc += t;
+    }
+    if (kept.length && kept[0] && kept[0].role === 'assistant') kept.shift();
+    if (!kept.length && recent.length) kept.push(recent[recent.length - 1]);
+    const dropped = recentAll.length - kept.length;
+    const messages = summaryMsgs.concat(kept);
+    const requestEstIn = estimateTokens(systemPrompt()) + messages.reduce((n, x) => n + estimateMessageTokens(x), 0);
+    return { messages, dropped, covered, requestEstIn };
+  }
   // 会话累计：有真实用量就用真实值，缺的轮次不计入
   function sessionUsage(s) {
     const out = { input: 0, output: 0, anyEst: false, count: 0 };
@@ -2744,6 +2796,8 @@
     const ratio = Number(state.estRatio) || 1;
     // 基线按会话分开存：切到别的会话/新建对话时不会沿用上一个会话的输入 token
     let base = state.currentId ? Number(state.promptBaselines[state.currentId]) || 0 : 0;
+    let droppedHint = 0;
+    let coveredHint = 0;
     if (!base && s) {
       let scale = 0;
       for (let i = 0; i < s.messages.length; i++) {
@@ -2759,15 +2813,25 @@
           }
         }
       }
+      const caps = provConf(state.cfg.provider).caps || {};
+      const capSig = (caps.vision ? 'v' : '') + (caps.files ? 'f' : '');
       const sig = String(state.currentId) + '|' + sessionActivity(s) + '|' + s.messages.length + '|' + scale
         + '|' + (s.contextSummary ? ((s.contextSummaryCount || 0) + ':' + s.contextSummary.length) : '0')
-        + '|' + systemPrompt().length + '|' + ratio;
+        + '|' + systemPrompt() + '|' + ratio + '|' + capSig + '|' + cfgSendLimit() + '|' + budget;
       if (ctxBaseCache.sid === state.currentId && ctxBaseCache.sig === sig) {
         base = ctxBaseCache.base;
+        droppedHint = ctxBaseCache.dropped || 0;
+        coveredHint = ctxBaseCache.covered || 0;
       } else {
-        base = Math.round((estimateTokens(systemPrompt()) + s.messages.reduce((n, m) => n + estimateMessageTokens(m), 0)) * ratio);
-        ctxBaseCache = { sid: state.currentId, sig, base };
+        const selected = buildSendContext(s, caps);
+        base = Math.round(selected.requestEstIn * ratio);
+        droppedHint = selected.dropped;
+        coveredHint = selected.covered;
+        ctxBaseCache = { sid: state.currentId, sig, base, dropped: droppedHint, covered: coveredHint };
       }
+    }
+    if (!coveredHint && s && s.contextSummary && (s.contextSummaryCount || 0) > 0) {
+      coveredHint = s.contextSummaryCount || 0;
     }
     const total = Math.round(base) + Math.round(estimateTokens(input) * ratio);
     if (!s || (!s.messages.length && !input.trim())) {
@@ -2779,10 +2843,15 @@
     const pct = Math.round((total / budget) * 100);
     el.textContent = total > budget ? '上下文超出' : ('上下文已用 ' + Math.min(999, Math.max(0, pct)) + '%');
     el.classList.toggle('over', total > budget);
-    el.classList.toggle('warn', total <= budget && pct >= 80);
-    el.title = total > budget
-      ? '已超过上下文上限，发送时会从最早的历史开始丢掉一部分'
+    el.classList.toggle('warn', total <= budget && (pct >= 80 || droppedHint > 0));
+    let tip = total > budget
+      ? '已超过上下文上限，本次只会保留最新内容；可点左侧「压缩上下文」保留前文要点'
       : '这次大约发送 ' + fmtTokens(total) + ' / ' + fmtTokens(budget) + ' tokens（按字数估算，实际以服务商为准）';
+    if (total <= budget && droppedHint > 0) {
+      tip += '；较早的 ' + droppedHint + ' 条消息超出窗口不会随本次发送，可点「压缩上下文」把要点保留进摘要';
+    }
+    if (s.contextSummary && coveredHint > 0) tip += '；已有摘要覆盖前 ' + coveredHint + ' 条';
+    el.title = tip;
   }
 
   // 根据协议类型构建 URL / headers / body
@@ -2911,7 +2980,8 @@
 
   // 流式请求核心：传入已构建好的 req、协议类型、以及承载输出的 AI 气泡。
   // 返回 { ok, reply, stopReason }。不碰 state.generating / s.messages（由调用方决定如何落库）。
-  async function streamReply(req, api, aiWrap, aiBubble, reqId, prefix) {
+  async function streamReply(req, api, aiWrap, aiBubble, reqId, prefix, opts) {
+    const silent = !!(opts && opts.silent); // 后台摘要等场景只需要最终文本，不碰任何 DOM / 滚动
     // 续写时 prefix 是这条回复原来已经写好的部分；渲染一律「prefix + 本次增量」，
     // 这样气泡里看到的是完整的一整段，而落库只存本次增量加回原消息。
     prefix = String(prefix || '');
@@ -2947,6 +3017,7 @@
       if (time) time.textContent = thinkSeconds ? thinkSeconds + ' 秒' : '';
     };
     const paintThink = (force) => {
+      if (silent) return;
       const t = aiWrap._think;
       if (!t) return;
       const now = performance.now();
@@ -2957,6 +3028,7 @@
       lastThinkPaint = performance.now();
     };
     const settleThink = (collapse, doneLabel) => {
+      if (silent) return;
       if (reasoning) paintThink(true);
       finishThink(doneLabel);
       const t = aiWrap._think;
@@ -2995,13 +3067,17 @@
 
     // 统一的"停止/超时"收尾（fetch 的 AbortError 与代理的停止标志共用）
     const finishStopped = () => {
+      const reason = flags.manualStop ? 'manual' : (flags.timedOut ? 'timeout' : 'manual');
+      const shownStop = stripMemTags(prefix + reply);
+      if (silent) {
+        aiWrap._rawText = shownStop;
+        return { ok: false, reply, reasoning, stopReason: reason, usage: used, thinkingSeconds: thinkSeconds };
+      }
       if (reasoning) paintThink(true);
       settleThink(true, '思考已停止');
-      const reason = flags.manualStop ? 'manual' : (flags.timedOut ? 'timeout' : 'manual');
       const tail = reason === 'timeout'
         ? '<em>（太久没响应，已自动停止）</em>'
         : '<em>（已手动停止）</em>';
-      const shownStop = stripMemTags(prefix + reply);
       aiBubble.innerHTML = renderMarkdown(shownStop) + ((prefix || reply) ? '\n\n' : '') + tail;
       aiWrap._rawText = shownStop;
       if (reason === 'timeout') toast('太久没收到回复，已自动停止');
@@ -3036,20 +3112,23 @@
       if (delta.reasoning) {
         if (!thinkStarted) thinkStarted = performance.now();
         reasoning += delta.reasoning;
-        if (!aiWrap._think) {
-          const details = document.createElement('details');
-          details.className = 'think-block thinking';
-          details.innerHTML =
-            '<summary><span class="think-label">正在思考<span class="think-dots"></span></span>' +
-            '<span class="think-time"></span></summary><div class="think-content"></div>';
-          const sum = details.querySelector('summary');
-          if (sum) sum.addEventListener('click', () => { thinkTouched = true; });
-          aiWrap._think = details;
-          aiWrap.insertBefore(details, aiBubble);
+        if (!silent) {
+          if (!aiWrap._think) {
+            const details = document.createElement('details');
+            details.className = 'think-block thinking';
+            details.innerHTML =
+              '<summary><span class="think-label">正在思考<span class="think-dots"></span></span>' +
+              '<span class="think-time"></span></summary><div class="think-content"></div>';
+            const sum = details.querySelector('summary');
+            if (sum) sum.addEventListener('click', () => { thinkTouched = true; });
+            aiWrap._think = details;
+            aiWrap.insertBefore(details, aiBubble);
+          }
+          paintThink(false);
         }
-        paintThink(false);
       }
       if (delta.text) {
+        if (silent) { reply += delta.text; return; }
         // 正文开始输出：思考动画结束；若用户没手动动过思考区，则自动收起，让正文成为焦点
         if (!reply && reasoning && aiWrap._think) settleThink(true);
         reply += delta.text;
@@ -3203,8 +3282,10 @@
           buf = '';   // 丢掉上次尝试残留的半行 SSE，别拼进下一次解析
           finishReason = '';
           truncated = false;
-          aiBubble.innerHTML = '<span class="retry-note">第 ' + attempt + '/' + (MAX_ATTEMPTS - 1) + ' 次重连（' + escapeHtml(describeError(e)) + '）</span>';
-          scrollBottom(true);
+          if (!silent) {
+            aiBubble.innerHTML = '<span class="retry-note">第 ' + attempt + '/' + (MAX_ATTEMPTS - 1) + ' 次重连（' + escapeHtml(describeError(e)) + '）</span>';
+            scrollBottom(true);
+          }
           await new Promise((r) => setTimeout(r, 700 * attempt * attempt));   // 700ms → 2.8s
           if (flags.manualStop || flags.timedOut) throw e;
           armTimer();   // 重新计时：还没收到字时按首字节时长（150s）
@@ -3212,10 +3293,21 @@
       }
       // 代理模式下 abort 不会中断后端，但停止标志已置位——按停止收尾，行为与 fetch 一致
       if (flags.manualStop || flags.timedOut) return finishStopped();
-      if (reasoning) paintThink(true);
-      settleThink(true);
       const shownText = stripMemTags(prefix + reply);
       const cutByLimit = truncated || finishReason === 'length';
+      if (silent) {
+        aiWrap._rawText = shownText;
+        return {
+          ok: !cutByLimit && !!(reply || reasoning),
+          reply,
+          reasoning,
+          stopReason: cutByLimit ? 'length' : ((reply || reasoning) ? '' : 'empty'),
+          usage: used,
+          thinkingSeconds: thinkSeconds,
+        };
+      }
+      if (reasoning) paintThink(true);
+      settleThink(true);
       const truncNote = '达到回复上限，回答已截断。可点「继续」接着写，或在设置里调高「回复上限」。';
       if (reply || prefix) {
         aiBubble.innerHTML = renderMarkdown(shownText);
@@ -3242,12 +3334,15 @@
         thinkingSeconds: thinkSeconds,
       };
     } catch (e) {
-      if (reasoning) paintThink(true);
-      settleThink(true, '思考已停止');
       if (e.name === 'AbortError' || flags.manualStop || flags.timedOut) {
         return finishStopped();
       }
       const msg = describeError(e);
+      if (silent) {
+        return { ok: false, reply, reasoning, stopReason: 'error', usage: used, thinkingSeconds: thinkSeconds };
+      }
+      if (reasoning) paintThink(true);
+      settleThink(true, '思考已停止');
       // 中途断流但已经收到正文：保住用户看到的内容，只在末尾标一句中断原因，别整段清空
       if (reply || prefix) {
         aiBubble.innerHTML = renderMarkdown(stripMemTags(prefix + reply)) + '\n\n<em>（回复中断：' + escapeHtml(msg) + '）</em>';
@@ -3262,6 +3357,29 @@
       if (idleTimer) clearTimeout(idleTimer);
       if (state.activeReqId === reqId) state.stopFlags = null;
     }
+  }
+
+  function showCompactBanner(text) {
+    const b = $('compact-banner');
+    if (!b) return;
+    const t = $('compact-banner-text');
+    if (t) t.textContent = text || '正在压缩上下文…';
+    b.classList.remove('hidden');
+  }
+  function hideCompactBanner() {
+    const b = $('compact-banner');
+    if (b) b.classList.add('hidden');
+  }
+  function cancelCompaction() {
+    if (!state.compacting) return;
+    state.manualStop = true;
+    if (state.stopFlags) state.stopFlags.manualStop = true;
+    cancelBackendStream(state.activeReqId);
+    if (state.abortController) {
+      try { state.abortController.abort(); } catch (e) {}
+    }
+    const t = $('compact-banner-text');
+    if (t) t.textContent = '正在取消压缩…';
   }
 
   // 把较早的对话交给 AI 总结成上下文摘要：本地原文完整保留，只影响发给模型的历史
@@ -3310,9 +3428,13 @@
     state.compacting = true;
     state.manualStop = false;
     updateSendBtn();
+    closeMobileSidebar();
+    showCompactBanner('正在压缩上下文：整理前 ' + cut + ' 条消息，请稍候…');
     let res = null;
     try {
       const req = buildRequest({ ...pre.conf, key: pre.liveKey, thinkingMode: 'off' }, [{ role: 'user', content: prompt }]);
+      // 摘要只需要 600 字左右：给这次请求单独压一个较低的 max_tokens，避免个别服务商按默认大上限慢生成。
+      try { if (req && req.body) req.body.max_tokens = Math.min(Number(req.body.max_tokens) || 2000, 2000); } catch (e) {}
       const tempWrap = document.createElement('div');
       const tempBubble = document.createElement('div');
       tempWrap._think = null;
@@ -3320,7 +3442,8 @@
       const prevActive = state.activeReqId;
       state.activeReqId = reqId;
       try {
-        res = await streamReply(req, pre.conf.api, tempWrap, tempBubble, reqId);
+        // silent：不渲染临时 Markdown、不滚动聊天区，长摘要压缩更快，也不会把用户正在看的位置拽到底部
+        res = await streamReply(req, pre.conf.api, tempWrap, tempBubble, reqId, '', { silent: true });
       } finally {
         if (state.activeReqId === reqId) state.activeReqId = prevActive || null;
       }
@@ -3328,11 +3451,13 @@
       res = { ok: false, stopReason: 'error' };
     } finally {
       state.compacting = false;
+      state.manualStop = false;
       state.abortController = null;
       state.stopFlags = null;
+      hideCompactBanner();
       updateSendBtn();
     }
-    if (res && res.ok && res.reply && res.reply.trim()) {
+    if (res && (res.ok || res.stopReason === 'length') && res.reply && res.reply.trim()) {
       // 压缩期间用户可能切换了会话：按 id 找回原会话再写入摘要
       const target = state.sessions.find((x) => x.id === s.id) || s;
       target.contextSummary = res.reply.trim();
@@ -3346,6 +3471,8 @@
       toast('已把前 ' + cut + ' 条消息压缩为摘要，本地原文仍完整保留', 3200);
     } else if (res && res.stopReason === 'error') {
       toast('上下文压缩失败，请稍后重试', 3000);
+    } else if (res && res.stopReason === 'timeout') {
+      toast('上下文压缩超时，请稍后重试', 3000);
     } else {
       toast('上下文压缩已取消', 2400);
     }
@@ -3357,48 +3484,12 @@
     opts = opts || {};
     // 续写模式：prefix 是这条回复已经写出来的部分，渲染时拼在增量前面
     const prefix = String(opts.prefix || '');
-    // 本地 s.messages 始终完整保留；发给 AI 时：
-    // 1) 有压缩摘要 → 摘要 + 最近的原文消息（摘要单独保留，不参与条数裁剪，避免聊久了摘要被挤掉）；
-    // 2) 没有摘要 → 最近几条原文消息（与后端 trim_messages 规则一致）。
-    const filtered = s.messages.filter((m) => m.role !== 'system');
+    // 本地 s.messages 始终完整保留；发给 AI 时统一由 buildSendContext 选窗口：
+    // 摘要在前 + 最近条数 + token 预算裁剪（右下角上下文指示器共用同一套逻辑）。
     const caps = conf.caps || { vision: false, files: false };
-    const covered = s.contextSummary ? Math.min(s.contextSummaryCount || 0, filtered.length) : 0;
-    const summaryMsgs = [];
-    let recentAll;
-    if (s.contextSummary && covered > 0) {
-      summaryMsgs.push(
-        { role: 'user', content: '【更早对话摘要，仅供你了解上下文】\n' + s.contextSummary },
-        { role: 'assistant', content: '已了解上述摘要。' }
-      );
-      recentAll = filtered.slice(covered).map((m) => prepareMessageForModel(m, caps));
-      // 摘要后紧跟的第一条若是 assistant（极少见），去掉它，保证对话以用户消息开始
-      if (recentAll[0] && recentAll[0].role === 'assistant') recentAll = recentAll.slice(1);
-    } else {
-      recentAll = filtered.map((m) => prepareMessageForModel(m, caps));
-    }
-    const limit = cfgSendLimit();
-    const maxRecent = Math.max(1, limit - summaryMsgs.length);
-    let recent = recentAll;
-    if (recent.length > maxRecent) {
-      recent = recent.slice(-maxRecent);
-      // 尽量从一轮的开头（user）开始，避免把 assistant 孤零零丢在最前
-      if (recent[0] && recent[0].role === 'assistant') recent = recent.slice(1);
-    }
-    // 再按 token 预算收紧（第二个约束：一条长文档能顶几十条闲聊，光按条数不划算）。
-    // 预算只算"发出去的内容"，给回复预留的 max_tokens 不占这份额度；摘要占用的预算先扣掉，但摘要本身始终保留。
-    const budget = cfgCtxTokens();
-    let acc = estimateTokens(systemPrompt()) + summaryMsgs.reduce((n, m) => n + estimateMessageTokens(m), 0);
-    const kept = [];
-    for (let i = recent.length - 1; i >= 0; i--) {
-      const t = estimateMessageTokens(recent[i]);
-      if (kept.length && acc + t > budget) break;
-      kept.unshift(recent[i]);
-      acc += t;
-    }
-    if (kept.length && kept[0] && kept[0].role === 'assistant') kept.shift();
-    if (!kept.length && recent.length) kept.push(recent[recent.length - 1]);
-    const dropped = recentAll.length - kept.length;
-    let messages = summaryMsgs.concat(kept);
+    const selected = buildSendContext(s, caps);
+    const dropped = selected.dropped;
+    let messages = selected.messages;
     if (dropped > 0 && !state.trimNotified) {
       state.trimNotified = true;
       toast('对话较长，已省略 ' + dropped + ' 条较早消息；可点左侧「压缩上下文」把前文压缩成摘要', 4200);
@@ -4493,7 +4584,8 @@
     };
     state.cfg.temperature = Math.round(readNum('set-temp', DEFAULT_TEMPERATURE, 0, 2) * 100) / 100;
     state.cfg.maxSendMsgs = Math.round(readNum('set-send-limit', DEFAULT_SEND_MSGS, 4, 200));
-    state.cfg.ctxTokens = Math.round(readNum('set-ctx-tokens', 8000, 1000, 200000));
+    state.cfg.ctxTokens = Math.round(readNum('set-ctx-tokens', DEFAULT_CTX_TOKENS, 1000, 200000));
+    state.cfg.ctxBudgetRev = CTX_SETTINGS_REV;
     state.cfg.maxTokens = Math.round(readNum('set-max-tokens', DEFAULT_MAX_TOKENS, 256, 65536));
     syncLegacyThinkingFields();
     saveConfig();
@@ -4745,6 +4837,7 @@
     on('new-chat', newSession);
     on('btn-new-top', newSession);
     on('btn-compact', compactContext);
+    on('compact-cancel', cancelCompaction);
     on('btn-session-manage', openSessionManager);
     on('btn-sidebar-toggle', toggleSidebar);
     const scrim = $('sidebar-scrim');
@@ -4765,6 +4858,11 @@
       });
     }
     on('scroll-bottom', () => scrollBottom(true));
+    // 手机端没有悬停提示：点一下上下文用量就把它弹成 toast，方便看清是否省略了较早消息
+    on('ctx-est', () => {
+      const el = $('ctx-est');
+      if (el && el.title) toast(el.title, 5200);
+    });
     const chatBox = $('chat');
     if (chatBox) chatBox.addEventListener('scroll', onChatScroll, { passive: true });
     // 拖拽文件到对话区：按类型分流到图片 / 文件两条既有附件通道（能力未开启时由 handleAttachFiles 给提示）

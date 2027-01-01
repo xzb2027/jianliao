@@ -1905,6 +1905,30 @@ body { font-family: var(--app-font); }
   .scroll-bottom { right: 14px; padding: 6px 10px; font-size: 11.5px; }
 }
 
+/* 上下文压缩进度条：手机端侧栏收起后也能看到正在压缩并可取消 */
+.compact-banner {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  width: calc(100% - 40px); max-width: 760px; margin: 0 auto 4px;
+  padding: 8px 12px; border: 1px solid var(--claude-line); border-radius: 10px;
+  background: var(--claude-surface); color: var(--claude-ink);
+  font-size: 12.5px; line-height: 1.45; box-shadow: var(--claude-shadow);
+}
+.compact-banner.hidden { display: none !important; }
+#compact-banner-text { flex: 1; min-width: 0; word-break: break-word; }
+.compact-spinner {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid var(--claude-line); border-top-color: var(--claude-accent);
+  animation: ctx-spin 1s linear infinite;
+}
+.compact-cancel {
+  flex: none; padding: 4px 10px; border: 1px solid var(--claude-line); border-radius: 8px;
+  background: transparent; color: var(--claude-ink-soft); font-family: inherit; font-size: 12px; cursor: pointer;
+}
+.compact-cancel:hover { color: var(--claude-danger); border-color: var(--claude-danger); }
+@media (max-width: 860px) {
+  .compact-banner { width: calc(100% - 24px); padding: 7px 10px; font-size: 12px; }
+}
+
 /* ============================================================
    24. 第三批：图片 / 文本文件附件 + 模型能力开关 + 附件预览
    ============================================================ */
@@ -2205,8 +2229,7 @@ body { font-family: var(--app-font); }
   margin-left: auto; align-self: center;
   font-size: 11px; color: var(--gutter-fg); opacity: .55;
   white-space: nowrap; user-select: none;
-  font-variant-numeric: tabular-nums;
-}
+  font-variant-numeric: tabular-nums; cursor: pointer; }
 .ctx-est.over { color: #e0776b; opacity: .95; }
 
 /* ============================================================
