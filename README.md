@@ -5,6 +5,7 @@
 **[下载最新版](https://github.com/xzb2027/jianliao/releases/latest)** · Windows 安装包 `Jianliao_v2027.1.2_Setup.exe` / 绿色版 `Jianliao_v2027.1.2_Portable.zip` / Android `Jianliao_v2027.1.2_Android.apk`
 
 - **平台**：Windows 10/11 x64 · Android（arm64-v8a）
+- **Code signing policy**：[签名政策（CODE_SIGNING_POLICY.md）](CODE_SIGNING_POLICY.md)
 - **技术栈**：Tauri 2 + Rust + 原生 HTML/CSS/JS
 - **模型**：支持配置多家服务商的 API，不绑定单一账号
 - **特点**：流式对话、深度思考、上下文压缩、图片 / 文档附件、长会话管理、会话备份恢复；配置和 API 密钥保存在本机
