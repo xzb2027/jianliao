@@ -1737,7 +1737,8 @@
     if (role === 'assistant') {
       bubble.innerHTML = content
         ? renderMarkdownCached(content)
-        : (thinkingText ? '<span class="think-only-note">（仅返回了思考过程，未生成正文）</span>' : '');
+        : (thinkingText ? '<span class="think-only-note">（仅返回了思考过程，未生成正文）</span>'
+          : (streaming ? '<span class="stream-wait">正在思考…</span>' : ''));
     } else {
       const atts = sanitizeAttachments(attachments);
       if (atts.length) {
@@ -1864,8 +1865,9 @@
         ensureActions().appendChild(contBtn);
       };
     } else if (role === 'user' && typeof idx === 'number') {
-      // 折叠按钮：长消息可收成单行，点击此按钮切换（不影响气泡内文本选择）
-      addFoldButton();
+      // 折叠按钮只给长消息/多行消息，短消息（如“你好”）下面不再挂一个无意义的“折叠”
+      const userText = String(content || '');
+      if (userText.length > 120 || userText.split('\n').length >= 3) addFoldButton();
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'edit-btn';
@@ -1905,12 +1907,18 @@
     }
     if (!ok) toast('复制失败，请手动选中文字复制');
   }
-  function addSysMsg(text, isError) {
+  function addSysMsg(text, isError, extraClass) {
     const el = document.createElement('div');
-    el.className = 'sys-msg' + (isError ? ' error' : '');
+    el.className = 'sys-msg' + (isError ? ' error' : '') + (extraClass ? ' ' + extraClass : '');
     el.innerHTML = '<span>' + escapeHtml(text) + '</span>';
     $('chat-inner').appendChild(el);
     scrollBottom(false);
+  }
+  // 空会话引导只属于“还没有消息”的状态；发出第一条消息时要移除，否则会一直挂在对话顶部
+  function removeWelcomeMsg() {
+    const box = $('chat-inner');
+    if (!box) return;
+    box.querySelectorAll('.sys-msg.welcome-msg').forEach((el) => el.remove());
   }
   // 统一的文件导出：安卓走原生 MediaStore 写入“下载/简聊”，桌面走系统下载；
 // 只有拿到明确的成功结果才提示成功，失败时给出真实原因，并可退回剪贴板。
@@ -2379,7 +2387,7 @@
       box.appendChild(buildSummaryBlock(s));
     }
     if (!s || !s.messages.length) {
-      addSysMsg(state.keyReady ? '开始一段新对话吧。' : '开始一段新对话吧。先在「设置」里填入 API Key。');
+      addSysMsg(state.keyReady ? '开始一段新对话吧。' : '开始一段新对话吧。先在「设置」里填入 API Key。', false, 'welcome-msg');
       updateCompactButton();
       updateSessionUsage();
       updateCtxEst();
@@ -3029,6 +3037,8 @@
     let lastPaintedRaw = null;
     let paintCost = 0;       // 上次 markdown 重绘耗时，用来自适应限流，避免长文占满主线程
     let lastThinkPaint = 0;  // 思考内容同样限流：折叠时看不到，不需要每个 token 都重写 DOM
+    let waitTimer = null;
+    let waitStart = 0;
     let finishReason = '';
     let truncated = false;
     // 思考区：默认只显示“正在思考…”一行，用户点开才看过程；结束后折叠为“已完成思考 · N 秒”
@@ -3093,6 +3103,23 @@
     };
     armTimer();
 
+    // 首包前的等待提示：发出请求就显示“正在思考…”，超过 3 秒追加已等待秒数，避免慢服务商被误认为卡死
+    const waitNote = silent ? null : aiBubble.querySelector('.stream-wait');
+    if (waitNote) {
+      waitStart = performance.now();
+      waitTimer = setInterval(() => {
+        if (!waitNote.isConnected) {
+          if (waitTimer) { clearInterval(waitTimer); waitTimer = null; }
+          return;
+        }
+        const sec = Math.floor((performance.now() - waitStart) / 1000);
+        if (sec >= 3) waitNote.textContent = '正在思考… 已等待 ' + sec + ' 秒';
+      }, 1000);
+    }
+    const clearWaitTimer = () => {
+      if (waitTimer) { clearInterval(waitTimer); waitTimer = null; }
+    };
+
     // 统一的"停止/超时"收尾（fetch 的 AbortError 与代理的停止标志共用）
     const finishStopped = () => {
       const reason = flags.manualStop ? 'manual' : (flags.timedOut ? 'timeout' : 'manual');
@@ -3141,6 +3168,7 @@
         if (!thinkStarted) thinkStarted = performance.now();
         reasoning += delta.reasoning;
         if (!silent) {
+          if (waitNote && waitNote.isConnected) { clearWaitTimer(); waitNote.remove(); }
           if (!aiWrap._think) {
             const details = document.createElement('details');
             details.className = 'think-block thinking';
@@ -3157,6 +3185,7 @@
       }
       if (delta.text) {
         if (silent) { reply += delta.text; return; }
+        if (waitNote && waitNote.isConnected) { clearWaitTimer(); waitNote.remove(); }
         // 正文开始输出：思考动画结束；若用户没手动动过思考区，则自动收起，让正文成为焦点
         if (!reply && reasoning && aiWrap._think) settleThink(true);
         reply += delta.text;
@@ -3383,6 +3412,8 @@
       return { ok: false, reply, reasoning, stopReason: 'error', usage: used, thinkingSeconds: thinkSeconds };
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
+      clearWaitTimer();
+      aiWrap.classList.remove('pending');
       if (state.activeReqId === reqId) state.stopFlags = null;
     }
   }
@@ -3538,6 +3569,7 @@
       const box = mkMsg('assistant', '', true, undefined, '');
       aiWrap = box.wrap;
       aiBubble = box.bubble;
+      aiWrap.classList.add('pending');
       $('chat-inner').appendChild(aiWrap);
     }
     scrollBottom(true);
@@ -3650,6 +3682,7 @@
     scrollBottom(false);
     return res;
     } finally {
+      if (aiWrap) aiWrap.classList.remove('pending');
       // 复位放在 finally：正常、异常、提前 return 都会经过这里；reqId 不匹配则说明
       // 这次请求已经被用户切走，状态归新请求管，不能在这里改。
       if (state.activeReqId === reqId) {
@@ -3689,6 +3722,7 @@
       delete state.promptBaselines[s.id];
       s.updatedAt = Date.now();
       // 只追加新气泡，不整表重绘（保留已有气泡上的按钮状态）
+      removeWelcomeMsg();
       $('chat-inner').appendChild(mkMsg('user', text, false, userIdx, '', attachments).wrap);
       $('input').value = '';
       state.pendingAttachments = [];

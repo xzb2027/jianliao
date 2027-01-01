@@ -27,7 +27,7 @@
     "targets": "nsis",
     "icon": ["icons/icon.ico"],
     "android": {
-      "versionCode": 2027001202
+      "versionCode": 2027001203
     }
   }
 }

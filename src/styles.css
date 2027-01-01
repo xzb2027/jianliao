@@ -926,7 +926,8 @@ html, body { font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragin
   border-color: var(--claude-accent);
   box-shadow: 0 0 0 3px var(--claude-accent-soft), var(--claude-shadow);
 }
-#input { font-size: 14px; color: var(--claude-ink); }
+#input { font-size: 14px; color: var(--claude-ink); overflow-y: auto; scrollbar-width: none; }
+#input::-webkit-scrollbar { display: none; width: 0; height: 0; }
 #input::placeholder { color: var(--claude-ink-faint); }
 #send-btn {
   width: 40px; height: 40px; border-radius: 11px;
@@ -2383,6 +2384,10 @@ body { font-family: var(--app-font); }
 .bubble .table-wrap th, .bubble .table-wrap td { white-space: nowrap; }
 .msg.ai .bubble .table-wrap table { font-size: 13px; }
 
+/* ---- 流式首包前的等待提示；等待期间不显示空的“复制”操作栏 ---- */
+.stream-wait { color: var(--claude-ink-faint); font-size: 13px; }
+.msg.ai.pending > .msg-actions { display: none; }
+
 /* ---- 消息操作：桌面悬停才显形；手机端弱化成轻量文字按钮 ---- */
 .msg-actions { margin-top: 3px; gap: 2px; }
 .msg-actions button {
@@ -2449,11 +2454,12 @@ body { font-family: var(--app-font); }
 @media (max-width: 860px) {
   #topbar { height: 52px; padding: 0 12px; gap: 6px; }
   #topbar .title {
-    display: block !important; flex: 0 1 auto; max-width: 30vw;
+    display: block !important; flex: 0 0 auto; max-width: 30vw;
     font-size: 14px; font-weight: 650;
   }
   #topbar .topbar-model { display: none; }
-  #topbar-model-slot { flex: 1 1 auto; min-width: 0; justify-content: flex-end; }
+  /* flex-basis 设为 0：模型胶囊只占标题之后剩下的空间，不再把短标题挤成“你·” */
+  #topbar-model-slot { flex: 1 1 0%; min-width: 0; justify-content: flex-end; }
   #topbar > .icon-btn { width: 40px; height: 40px; min-width: 40px; }
   #topbar #btn-new-top { display: inline-flex; }
   .chat-inner { padding: 0 14px; }
