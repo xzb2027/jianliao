@@ -1076,6 +1076,9 @@
       (open) => open + '<button type="button" class="code-copy" data-codecopy="1" title="复制这段代码">复制</button>');
     // 所有链接新窗口打开 + noopener（安全）
     html = html.replace(/<a href=/g, '<a target="_blank" rel="noopener noreferrer" href=');
+    // 表格外层包一层横向滚动容器：手机上宽表格不会撑破气泡
+    html = html.replace(/<table(?:\s[^>]*)?>/g, (m) => '<div class="table-wrap">' + m);
+    html = html.replace(/<\/table>/g, '</table></div>');
     return html;
   }
 
@@ -1110,6 +1113,15 @@
     for (let i = 0; i < links.length; i++) {
       links[i].setAttribute('target', '_blank');
       links[i].setAttribute('rel', 'noopener noreferrer');
+    }
+    const tables = frag.querySelectorAll('table');
+    for (let i = 0; i < tables.length; i++) {
+      const t = tables[i];
+      if (!t.parentNode) continue;
+      const wrap = document.createElement('div');
+      wrap.className = 'table-wrap';
+      t.parentNode.insertBefore(wrap, t);
+      wrap.appendChild(t);
     }
     return frag;
   }
@@ -1303,7 +1315,16 @@
     });
     return list.sort((a, b) => sessionActivity(b) - sessionActivity(a));
   }
+  function updateTopbarTitle() {
+    const el = $('topbar-title');
+    if (!el) return;
+    const s = currentSession();
+    const title = (s ? sessionTitle(s) : '') || APP_TITLE;
+    el.textContent = title;
+    el.title = title;
+  }
   function renderSessions() {
+    updateTopbarTitle();
     const box = $('session-list');
     if (!box) return;
     box.innerHTML = '';
@@ -1526,7 +1547,8 @@
   function updateAttachButtons() {
     const bi = $('btn-attach-image');
     const bf = $('btn-attach-file');
-    if (!bi && !bf) return;
+    const bp = $('btn-attach-plus');
+    if (!bi && !bf && !bp) return;
     const c = provConf(state.cfg.provider);
     const caps = c.caps || {};
     const dis = !!state.generating || !!state.compacting || !!state.preparing || state.processingAttachments > 0;
@@ -1543,6 +1565,11 @@
       bf.title = caps.files
         ? '添加文件（纯文本、新版 Word、新版 Excel）'
         : '当前模型未开启文件能力，点击查看开启方法';
+    }
+    if (bp) {
+      bp.disabled = dis;
+      bp.classList.toggle('cap-off', !caps.vision && !caps.files);
+      bp.title = (caps.vision || caps.files) ? '添加图片或文件' : '当前模型未开启图片或文件能力';
     }
   }
   function renderAttachPreview() {
@@ -2339,6 +2366,7 @@
     return bar;
   }
   function renderChat(opts) {
+    updateTopbarTitle();
     const preserveScroll = !!(opts && opts.preserveScroll);
     const chatEl = $('chat');
     const oldHeight = chatEl ? chatEl.scrollHeight : 0;
@@ -4794,6 +4822,12 @@
   }
 
   // ---------- 事件绑定 ----------
+  function closeSessionTools() {
+    const m = $('session-tools-menu');
+    if (m) m.classList.add('hidden');
+    const b = $('btn-session-tools');
+    if (b) b.setAttribute('aria-expanded', 'false');
+  }
   function bind() {
     const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
     $('send-btn').onclick = () => { if (state.generating) stopGeneration(); else sendMessage(); };
@@ -4822,6 +4856,38 @@
       const fi = $('attach-file-input');
       if (fi) { fi.value = ''; fi.click(); }
     });
+    // 手机端附件入口收成一个「＋ 附件」按钮，菜单里选图片 / 文件
+    const attachPlus = $('btn-attach-plus');
+    const attachMenu = $('attach-menu');
+    if (attachPlus && attachMenu) {
+      attachPlus.addEventListener('click', (e) => {
+        e.stopPropagation();
+        attachMenu.classList.toggle('hidden');
+      });
+    }
+    on('attach-menu-image', () => {
+      if (attachMenu) attachMenu.classList.add('hidden');
+      const b = $('btn-attach-image');
+      if (b) b.click();
+    });
+    on('attach-menu-file', () => {
+      if (attachMenu) attachMenu.classList.add('hidden');
+      const b = $('btn-attach-file');
+      if (b) b.click();
+    });
+    const toolsBtn = $('btn-session-tools');
+    const toolsMenu = $('session-tools-menu');
+    if (toolsBtn && toolsMenu) {
+      toolsBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const show = toolsMenu.classList.contains('hidden');
+        toolsMenu.classList.toggle('hidden', !show);
+        toolsBtn.setAttribute('aria-expanded', show ? 'true' : 'false');
+      });
+      toolsMenu.querySelectorAll('button').forEach((b) => {
+        b.addEventListener('click', () => closeSessionTools());
+      });
+    }
     const imgInput = $('attach-image-input');
     if (imgInput) imgInput.addEventListener('change', (e) => {
       const files = e.target.files ? Array.from(e.target.files) : [];
@@ -4924,7 +4990,6 @@
       if (f) importBackup(f);
     });
     on('btn-settings', () => openSettings('models'));
-    on('btn-settings-top', () => openSettings('models'));  // 顶栏设置入口：窄屏侧栏收起时仍可配置 API
     on('save-settings', saveSettings);
     on('btn-theme', () => openSettings('appearance'));
     on('model-add', addCustomProvider);
@@ -4979,7 +5044,13 @@
       else if (next === 'on') toast('思考模式：已开启');
       else toast('思考模式：已关闭');
     };
-    document.addEventListener('click', () => $('model-menu').classList.add('hidden'));
+    document.addEventListener('click', () => {
+      const mm = $('model-menu');
+      if (mm) mm.classList.add('hidden');
+      closeSessionTools();
+      const am = $('attach-menu');
+      if (am) am.classList.add('hidden');
+    });
     document.querySelectorAll('[data-close]').forEach((el) => {
       el.onclick = () => {
         const p = $(el.dataset.close);
@@ -4991,7 +5062,13 @@
       if (e.key === 'Escape') {
         if (!$('settings-panel').classList.contains('hidden')) closeSettings();
         else if ($('session-manager') && !$('session-manager').classList.contains('hidden')) $('session-manager').classList.add('hidden');
-        else if ($('attachment-viewer') && !$('attachment-viewer').classList.contains('hidden')) $('attachment-viewer').classList.add('hidden');
+        else if ($('attachment-viewer') && !$('attachment-viewer').classList.contains('hidden')) {
+          $('attachment-viewer').classList.add('hidden');
+          if ($('att-viewer-body')) $('att-viewer-body').innerHTML = '';
+        }
+        else if ($('attach-menu') && !$('attach-menu').classList.contains('hidden')) $('attach-menu').classList.add('hidden');
+        else if ($('session-tools-menu') && !$('session-tools-menu').classList.contains('hidden')) closeSessionTools();
+        else if (state.compacting) cancelCompaction();
         else $('model-menu').classList.add('hidden');
       }
     });
@@ -5046,12 +5123,16 @@
   // 单版本标题统一为「简聊」；原基础版隐藏陪伴/记忆入口、回退暮色主题的逻辑已随单版本合并移除。
   function applyProfile() {
     if ($('app-name')) $('app-name').textContent = APP_TITLE;
-    if ($('topbar-title')) $('topbar-title').textContent = APP_TITLE;
+    updateTopbarTitle();
     if (document.title && document.title.indexOf('简聊') === 0) document.title = APP_TITLE;
   }
 
   // 安卓系统返回键：先关弹窗/菜单/侧栏，再停生成，最后才交回系统退出应用（由 MainActivity 调用）
   function handleAndroidBack() {
+    const tm = $('session-tools-menu');
+    if (tm && !tm.classList.contains('hidden')) { closeSessionTools(); return true; }
+    const am = $('attach-menu');
+    if (am && !am.classList.contains('hidden')) { am.classList.add('hidden'); return true; }
     const sp = $('settings-panel');
     if (sp && !sp.classList.contains('hidden')) { closeSettings(); return true; }
     const sm = $('session-manager');
@@ -5065,6 +5146,7 @@
     const mm = $('model-menu');
     if (mm && !mm.classList.contains('hidden')) { mm.classList.add('hidden'); return true; }
     if (isNarrowScreen() && !state.cfg.sidebarCollapsed) { toggleSidebar(); return true; }
+    if (state.compacting) { cancelCompaction(); return true; }
     if (state.generating) { stopGeneration(); toast('已停止生成'); return true; }
     return false;
   }

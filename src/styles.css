@@ -2264,3 +2264,229 @@ body { font-family: var(--app-font); }
 
 /* 会话详情里的累计用量卡片占满一行 */
 .sm-stat-wide { grid-column: 1 / -1; }
+
+/* ============================================================
+   28. 界面减法重构：对话优先，工具退后
+   目标：AI 正文直接铺开、操作按钮弱化、侧栏工具收进菜单、
+   手机端输入区收成一行；所有颜色继续走主题令牌。
+   ============================================================ */
+
+/* ---- 顶栏：标题=当前会话；图标按钮去掉描边；新建按钮弱化 ---- */
+#topbar {
+  height: 54px; padding: 0 18px; gap: 10px;
+  background: var(--claude-bg); border-bottom: 1px solid var(--claude-line-soft);
+}
+#topbar .title {
+  flex: 0 1 auto; min-width: 0; max-width: 38%;
+  font-size: 15px; font-weight: 650; color: var(--claude-ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#topbar .topbar-model {
+  background: transparent; border-color: transparent; color: var(--claude-ink-faint);
+  font-weight: 500; padding: 2px 4px; max-width: 220px;
+}
+#topbar .icon-btn {
+  background: transparent; border-color: transparent; box-shadow: none;
+  color: var(--claude-ink-soft);
+}
+#topbar .icon-btn:hover { background: var(--claude-surface-2); border-color: transparent; color: var(--claude-ink); }
+#topbar #btn-sidebar-toggle, #topbar #btn-new-top {
+  background: transparent; color: var(--claude-ink-soft); border-color: transparent;
+}
+#topbar #btn-sidebar-toggle:hover, #topbar #btn-new-top:hover {
+  background: var(--claude-surface-2); color: var(--claude-ink); border-color: transparent;
+}
+
+/* ---- 侧栏：只保留新建对话 + 搜索 + 会话列表；工具收进 ⋯ 菜单 ---- */
+.sb-head { padding: 14px 14px 8px; gap: 8px; }
+.sb-head .logo { color: var(--claude-accent); }
+#app-name { font-weight: 700; font-size: 15px; }
+.sb-tools-btn {
+  margin-left: auto; width: 32px; height: 32px; flex: none;
+  border: none; border-radius: 8px; background: transparent;
+  color: var(--claude-ink-faint); font-size: 18px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .14s, color .14s;
+}
+.sb-tools-btn:hover { background: var(--claude-surface-2); color: var(--claude-ink); }
+.sb-tools-menu {
+  display: flex; flex-direction: column; gap: 2px;
+  margin: 0 12px 10px; padding: 6px;
+  border: 1px solid var(--claude-line); border-radius: 12px;
+  background: var(--claude-surface); box-shadow: var(--claude-shadow);
+}
+.sb-tools-menu button {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  border: none; background: transparent; border-radius: 8px;
+  padding: 8px 10px; text-align: left; cursor: pointer;
+  color: var(--claude-ink-soft); font-family: inherit; font-size: 12.5px;
+  transition: background .12s, color .12s;
+}
+.sb-tools-menu button:hover { background: var(--claude-surface-2); color: var(--claude-ink); }
+.sb-tools-menu button.danger { color: var(--claude-danger); }
+.sb-tools-menu button:disabled { opacity: .45; cursor: not-allowed; }
+.sb-tools-menu button.compacting::before {
+  content: ''; width: 12px; height: 12px; flex: none; border-radius: 50%;
+  border: 2px solid var(--claude-line); border-top-color: var(--claude-accent);
+  animation: ctx-spin 1s linear infinite;
+}
+.sb-tools-sep { height: 1px; margin: 4px 6px; background: var(--claude-line-soft); }
+.sb-search { margin: 0 12px 10px; }
+
+/* ---- 消息：AI 正文去卡片直接铺开；用户气泡与代码块才是卡片 ---- */
+#chat { padding: 22px 0 10px; }
+.chat-inner { max-width: 780px; padding: 0 28px; }
+.msg { margin-bottom: 18px; }
+.msg.ai > .bubble {
+  background: transparent !important; border: none !important; box-shadow: none !important;
+  border-radius: 0 !important; padding: 2px 0 !important; max-width: 100%;
+}
+.msg.user > .bubble {
+  padding: 10px 14px !important; border-radius: 18px 6px 18px 18px !important;
+  background: var(--claude-user-bubble); color: var(--claude-ink);
+  border: 1px solid transparent; box-shadow: none;
+}
+.bubble { font-size: 14.5px; line-height: 1.72; color: var(--claude-ink); }
+.bubble p { margin: 0 0 9px; }
+.bubble p:last-child { margin-bottom: 0; }
+.bubble h1, .bubble h2, .bubble h3, .bubble h4 { margin: 14px 0 7px; line-height: 1.35; }
+.bubble ul, .bubble ol { margin: 6px 0 9px; padding-left: 22px; }
+.bubble li { margin: 3px 0; }
+.bubble a { color: var(--claude-accent-deep); text-decoration: underline; text-underline-offset: 2px; }
+.bubble code {
+  background: var(--claude-surface-2); color: var(--claude-accent-deep);
+  padding: 1px 5px; border-radius: 5px; font-size: .88em;
+}
+.bubble pre {
+  background: var(--claude-sidebar); border: 1px solid var(--claude-line);
+  border-radius: 12px; padding: 12px 14px; margin: 10px 0;
+}
+.bubble pre code { background: transparent; color: var(--claude-ink); padding: 0; font-size: 12.5px; }
+.bubble pre[data-lang] { padding-top: 30px; }
+.bubble pre[data-lang]::before {
+  background: transparent; color: var(--claude-ink-faint);
+  border-left: 1px solid var(--claude-line-soft); border-bottom: 1px solid var(--claude-line-soft);
+  border-radius: 0 11px 0 8px; padding: 4px 9px;
+  font-size: 10px; font-weight: 600; letter-spacing: .2px; opacity: .9;
+}
+.bubble blockquote {
+  background: var(--claude-surface-2); color: var(--claude-ink);
+  border-left: 3px solid var(--claude-accent); border-radius: 0 8px 8px 0;
+  padding: 7px 13px; margin: 9px 0;
+}
+.bubble .table-wrap {
+  overflow-x: auto; margin: 10px 0; padding: 0;
+  border: 1px solid var(--claude-line-soft); border-radius: 10px;
+  -webkit-overflow-scrolling: touch;
+}
+.bubble .table-wrap table { margin: 0; width: 100%; min-width: max-content; }
+.bubble .table-wrap th, .bubble .table-wrap td { white-space: nowrap; }
+.msg.ai .bubble .table-wrap table { font-size: 13px; }
+
+/* ---- 消息操作：桌面悬停才显形；手机端弱化成轻量文字按钮 ---- */
+.msg-actions { margin-top: 3px; gap: 2px; }
+.msg-actions button {
+  border: none; background: transparent; border-radius: 7px;
+  padding: 4px 7px; font-size: 11.5px; color: var(--claude-ink-faint);
+  opacity: .78; transition: background .12s, color .12s, opacity .12s;
+}
+.msg-actions button:hover { background: var(--claude-surface-2); color: var(--claude-accent-deep); opacity: 1; }
+@media (hover: hover) and (pointer: fine) {
+  .msg-actions { opacity: 0; transition: opacity .15s; }
+  .msg:hover .msg-actions, .msg:focus-within .msg-actions, .msg-actions:focus-within { opacity: 1; }
+}
+
+/* ---- 输入区：轻量边框取代大光晕，工具条一行收齐 ---- */
+#composer { padding: 8px 28px 16px; }
+.composer-inner { max-width: 780px; }
+.composer-toolbar { gap: 6px; margin-bottom: 6px; }
+.input-wrap {
+  border: 1px solid var(--claude-line); border-radius: 14px;
+  background: var(--claude-surface); padding: 9px 9px 9px 16px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+  transition: border-color .15s, box-shadow .15s;
+}
+.input-wrap:focus-within {
+  border-color: var(--claude-accent);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .05);
+}
+:root[data-edge-glow] .input-wrap:focus-within {
+  border-color: var(--claude-line);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .05) !important;
+}
+.input-wrap::before, .input-wrap::after, #send-btn::before, #send-btn::after { animation: none !important; }
+:root[data-edge-glow="idle"] .input-wrap::before,
+:root[data-edge-glow="idle"] #send-btn::before { opacity: .22 !important; }
+:root[data-edge-glow="busy"] .input-wrap::after,
+:root[data-edge-glow="busy"] #send-btn::after { opacity: .32 !important; }
+#send-btn { width: 38px; height: 38px; border-radius: 11px; box-shadow: none; }
+#ctx-est {
+  margin-left: auto; flex: none; font-size: 11px; padding: 3px 8px;
+  border-radius: 999px; background: var(--claude-surface-2);
+  color: var(--claude-ink-faint); white-space: nowrap;
+  max-width: 46vw; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+#ctx-est:empty { display: none; }
+#ctx-est.warn { color: var(--claude-ink-soft); }
+#ctx-est.over { color: var(--claude-danger); background: transparent; }
+
+/* 手机端附件菜单 */
+.attach-more { position: relative; display: none; }
+.attach-menu {
+  position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 40;
+  min-width: 120px; padding: 6px; display: flex; flex-direction: column; gap: 2px;
+  border: 1px solid var(--claude-line); border-radius: 12px;
+  background: var(--claude-surface); box-shadow: var(--claude-shadow-lg);
+}
+.attach-menu button {
+  border: none; background: transparent; border-radius: 8px;
+  padding: 9px 12px; text-align: left; cursor: pointer;
+  color: var(--claude-ink-soft); font-family: inherit; font-size: 12.5px;
+}
+.attach-menu button:hover { background: var(--claude-surface-2); color: var(--claude-ink); }
+
+/* ---- 手机端：正文更舒展、输入区一行、顶栏保留会话标题 ---- */
+@media (max-width: 860px) {
+  #topbar { height: 52px; padding: 0 12px; gap: 6px; }
+  #topbar .title {
+    display: block !important; flex: 0 1 auto; max-width: 30vw;
+    font-size: 14px; font-weight: 650;
+  }
+  #topbar .topbar-model { display: none; }
+  #topbar-model-slot { flex: 1 1 auto; min-width: 0; justify-content: flex-end; }
+  #topbar > .icon-btn { width: 40px; height: 40px; min-width: 40px; }
+  #topbar #btn-new-top { display: inline-flex; }
+  .chat-inner { padding: 0 14px; }
+  #chat { padding: 16px 0 8px; }
+  .msg { margin-bottom: 14px; }
+  .msg .bubble { font-size: 14.5px; line-height: 1.65; padding: 9px 13px; }
+  .msg.ai > .bubble { padding: 2px 0 !important; }
+  .msg.user > .bubble { padding: 9px 13px !important; max-width: 92%; }
+  .bubble p { margin: 0 0 8px; }
+  .bubble h1, .bubble h2, .bubble h3, .bubble h4 { margin: 11px 0 6px; }
+  .bubble ul, .bubble ol { margin: 5px 0 8px; padding-left: 20px; }
+  .bubble pre { padding: 10px 12px; margin: 8px 0; }
+  .bubble pre[data-lang] { padding-top: 28px; }
+  .bubble pre code { font-size: 13px; line-height: 1.55; }
+  .bubble blockquote { padding: 6px 11px; margin: 7px 0; }
+  .bubble .table-wrap { margin: 8px 0; }
+  .bubble .table-wrap table { font-size: 12.5px; }
+  .bubble .table-wrap th, .bubble .table-wrap td { padding: 6px 9px; }
+  .think-block { margin-bottom: 6px; }
+  .think-block .think-content { font-size: 13px; line-height: 1.6; max-height: 240px; }
+  .msg-actions { margin-top: 2px; gap: 0; }
+  .msg-actions button { min-height: 34px; min-width: 34px; padding: 4px 7px; font-size: 11.5px; }
+  .attach-more { display: inline-flex; }
+  #btn-attach-image, #btn-attach-file { display: none !important; }
+  .composer-toolbar { flex-wrap: wrap; row-gap: 5px; }
+  #composer { padding: 6px 12px max(9px, env(safe-area-inset-bottom, 0px)); }
+  .input-wrap { padding: 6px 7px 6px 13px; border-radius: 14px; }
+  #send-btn { width: 36px; height: 36px; }
+  .composer-toolbar .think-toggle { padding: 5px 9px; font-size: 12px; min-height: 36px; }
+  .sb-tools-btn { width: 36px; height: 36px; }
+}
+
+/* ---- 浅色主题对比微调：减少大块强调色，让正文更稳 ---- */
+:root[data-theme="white"] .msg.user > .bubble,
+:root[data-theme="yellow"] .msg.user > .bubble,
+:root[data-theme="green"] .msg.user > .bubble { border: 1px solid var(--claude-line-soft); }
