@@ -478,7 +478,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 
 #chat {
   flex: 1; overflow-y: auto; padding: 24px 0 8px;
-  scroll-behavior: smooth;
+  /* 流式跟随由 JS 直接写 scrollTop；不要用 smooth，否则输出时滚动会滞后且每帧改写样式 */
   -webkit-overflow-scrolling: touch;   /* Android/iOS 惯性滚动，避免生涩 */
   overscroll-behavior-y: contain;      /* 滚到顶/底不牵动整个页面 */
 }

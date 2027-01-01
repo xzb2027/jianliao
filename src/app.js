@@ -486,8 +486,39 @@
   // 会话存储：Tauri 下落到 data_dir()/sessions.json（磁盘权威源），首次从 localStorage 迁移；
   // 纯浏览器/迁移失败时回退 localStorage。图片 base64 和大文本不会再塞爆 5MB 的 localStorage。
   let sessionsUseDisk = false;
-  // 已写入磁盘的会话快照（id → JSON 串），用于只写变化的会话
+  // 已写入磁盘的会话快照（id → JSON 串）与轻量特征（id → sig），用于只写变化的会话
   let sessionsSaved = new Map();
+  let sessionsSavedSig = new Map();
+  // 不扫描正文内容、只读长度和关键字段的轻特征：未命中时再 JSON.stringify，避免每次保存把全部带图会话重新序列化
+  function sessionCheapSig(s) {
+    if (!s) return '';
+    let weight = 0;
+    let flags = 0;
+    const msgs = Array.isArray(s.messages) ? s.messages : [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m) continue;
+      if (typeof m.content === 'string') weight += m.content.length;
+      else if (Array.isArray(m.content)) weight += m.content.length;
+      if (typeof m.thinking === 'string') weight += m.thinking.length;
+      if (m.interrupted === true) flags++;
+      if (m.truncated === true) flags += 2;
+      if (m.usage) weight += (Number(m.usage.input) || 0) + (Number(m.usage.output) || 0) + (m.usage.est ? 1 : 0);
+      if (Array.isArray(m.attachments)) {
+        for (let j = 0; j < m.attachments.length; j++) {
+          const a = m.attachments[j];
+          if (!a) continue;
+          weight += 1 + String(a.kind || '').length + String(a.name || '').length
+            + String(a.text || '').length + String(a.dataUrl || '').length;
+        }
+      }
+    }
+    return [
+      String(s.id || ''), String(s.title || ''), s.renamed === true ? '1' : '0',
+      Number(s.ts) || 0, sessionActivity(s), msgs.length, weight, flags,
+      s.contextSummary ? ('1:' + (Number(s.contextSummaryCount) || 0) + ':' + String(s.contextSummary).length) : '0',
+    ].join('|');
+  }
   let sessionsSaveChain = Promise.resolve();
   let sessionsSaveWarned = false;
   let sessionMutationSeq = 0; // 用户对会话做过改动的序号，用来判断启动读盘超时后是否要保留内存里的新改动
@@ -497,9 +528,10 @@
   // 只把磁盘里缺失的旧会话补进列表，同时把内存里的新会话补写回磁盘，谁也不丢。
   function mergeLateDiskSessions(diskList) {
     sessionsSaved = new Map();
+    sessionsSavedSig = new Map();
     diskList.forEach((s) => {
       if (!s || !s.id) return;
-      try { sessionsSaved.set(String(s.id), JSON.stringify(s)); } catch (e) {}
+      try { sessionsSaved.set(String(s.id), JSON.stringify(s)); sessionsSavedSig.set(String(s.id), sessionCheapSig(s)); } catch (e) {}
     });
     const have = new Set(state.sessions.map((s) => s && s.id));
     diskList.forEach((s) => { if (s && s.id && !have.has(s.id)) state.sessions.push(s); });
@@ -550,9 +582,10 @@
       }
       state.sessions = incoming;
       sessionsSaved = new Map();
+      sessionsSavedSig = new Map();
       state.sessions.forEach((s) => {
         if (!s || !s.id) return;
-        try { sessionsSaved.set(String(s.id), JSON.stringify(s)); } catch (e) {}
+        try { sessionsSaved.set(String(s.id), JSON.stringify(s)); sessionsSavedSig.set(String(s.id), sessionCheapSig(s)); } catch (e) {}
       });
       sortSessionsByActivity();
       if (!state.currentId || !state.sessions.some((s) => s.id === state.currentId)) {
@@ -625,36 +658,54 @@
     }
     return sessionsUseDisk;
   }
-  // 差分写盘：只把变化的会话写成单文件，删除的会话删文件（避免每次整份重写）
-  async function syncSessionsToDisk(list) {
-    const alive = [];
-    for (let i = 0; i < list.length; i++) {
-      const s = list[i];
+  // 差分写盘：只把变化的会话写成单文件，删除的会话删文件（避免每次整份重写）。
+  // 旧实现每次 saveSessions 都 JSON.parse(JSON.stringify(state.sessions)) 深拷贝全部会话，
+  // 带图片/长文时点一下会话或发一条消息就会在主线程卡一下；现在只序列化一次并给变化的会话排队。
+  function buildSessionWritePlan() {
+    const puts = [];
+    const alive = new Set();
+    for (let i = 0; i < state.sessions.length; i++) {
+      const s = state.sessions[i];
       if (!s || !s.id) continue;
       const id = String(s.id);
-      alive.push(id);
+      alive.add(id);
+      const sig = sessionCheapSig(s);
+      if (sessionsSaved.has(id) && sessionsSavedSig.get(id) === sig) continue; // 未变：不序列化、不扫描大附件
       let json;
       try { json = JSON.stringify(s); } catch (e) { continue; }
-      if (sessionsSaved.get(id) === json) continue; // 没变，不写
-      await tauriInvoke('session_put', { id: id, value: s });
-      sessionsSaved.set(id, json);
+      if (sessionsSaved.get(id) === json) { sessionsSavedSig.set(id, sig); continue; } // 特征变了但内容没变
+      let value;
+      try { value = JSON.parse(json); } catch (e) { continue; }
+      puts.push({ id, json, value, sig });
     }
     const stale = [];
-    sessionsSaved.forEach((v, id) => { if (alive.indexOf(id) < 0) stale.push(id); });
-    for (let j = 0; j < stale.length; j++) {
-      await tauriInvoke('session_delete', { id: stale[j] });
-      sessionsSaved.delete(stale[j]);
+    sessionsSaved.forEach((v, id) => { if (!alive.has(id)) stale.push(id); });
+    return { puts, stale };
+  }
+  async function applySessionWritePlan(plan) {
+    for (let i = 0; i < plan.puts.length; i++) {
+      const p = plan.puts[i];
+      await tauriInvoke('session_put', { id: p.id, value: p.value });
+      sessionsSaved.set(p.id, p.json);
+      sessionsSavedSig.set(p.id, p.sig);
+    }
+    for (let j = 0; j < plan.stale.length; j++) {
+      const id = plan.stale[j];
+      await tauriInvoke('session_delete', { id });
+      sessionsSaved.delete(id);
+      sessionsSavedSig.delete(id);
     }
   }
   function saveSessions() {
     sessionMutationSeq++;
     if (sessionsUseDisk) {
-      let snapshot;
-      try { snapshot = JSON.parse(JSON.stringify(state.sessions)); }
+      let plan;
+      try { plan = buildSessionWritePlan(); }
       catch (e) { return false; }
+      if (!plan.puts.length && !plan.stale.length) return true;
       // 串行写入，保证先后顺序；快照在调用时固定，后续改内存不会污染排队中的写盘
       sessionsSaveChain = sessionsSaveChain
-        .then(() => syncSessionsToDisk(snapshot))
+        .then(() => applySessionWritePlan(plan))
         .then(() => { sessionsSaveWarned = false; })
         .catch((e) => {
           if (!sessionsSaveWarned) {
@@ -974,8 +1025,12 @@
   // 记忆功能已移除，但旧会话里可能还留着这些标记；这里只做显示层剥离，不再解析、不再写入。
   const MEM_RE = /(?:<mem>|\[\[记\]\])([\s\S]*?)(?:<\/mem>|\[\[\/记\]\])/gi;
   const MEM_OPEN_RE = /(?:<mem>|\[\[记\]\])/i;
+  const MEM_ANY_RE = /(?:<mem>|<\/mem>|\[\[记\]\]|\[\[\/记\]\])/i;
   function stripMemTags(text) {
-    let out = String(text || '').replace(MEM_RE, '');
+    let out = String(text || '');
+    // 绝大多数回复里没有旧版记忆标记；一次轻量检测避免每个增量都跑全文替换（保留大小写不敏感语义）。
+    if (!MEM_ANY_RE.test(out)) return out.replace(/\s+$/, '');
+    out = out.replace(MEM_RE, '');
     const open = out.search(MEM_OPEN_RE);
     if (open >= 0) out = out.slice(0, open);
     return out.replace(/\s+$/, '');
@@ -1012,6 +1067,72 @@
     return html;
   }
 
+  // 流式阶段直接拿到清理后的 DOM 片段：跳过「DOMPurify 序列化回字符串 -> 再 innerHTML 解析一次」
+  // 的双重解析，长回复每次刷新都少一次整段 DOM 构建。代码块语言角标 / 复制按钮 / 外链属性在这里补。
+  function markdownHtmlToFragment(html) {
+    const frag = window.DOMPurify.sanitize(html, {
+      USE_PROFILES: { html: true },
+      ADD_ATTR: ['target'],
+      FORBID_TAGS: ['style', 'form', 'input', 'button'],
+      FORBID_ATTR: ['style', 'onerror', 'onload'],
+      RETURN_DOM_FRAGMENT: true,
+    });
+    const pres = frag.querySelectorAll('pre');
+    for (let i = 0; i < pres.length; i++) {
+      const pre = pres[i];
+      const code = pre.querySelector('code');
+      if (code) {
+        const cls = String(code.className || '');
+        const m = cls.match(/(?:^|\s)language-([^\s]+)/);
+        if (m) pre.setAttribute('data-lang', m[1]);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'code-copy';
+      btn.dataset.codecopy = '1';
+      btn.title = '复制这段代码';
+      btn.textContent = '复制';
+      pre.appendChild(btn);
+    }
+    const links = frag.querySelectorAll('a[href]');
+    for (let i = 0; i < links.length; i++) {
+      links[i].setAttribute('target', '_blank');
+      links[i].setAttribute('rel', 'noopener noreferrer');
+    }
+    return frag;
+  }
+  function renderMarkdownFragment(text) {
+    const raw = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
+    const fallback = () => {
+      const f = document.createDocumentFragment();
+      f.appendChild(document.createTextNode(raw));
+      return f;
+    };
+    if (!MD_LIBS_OK) return fallback();
+    let html;
+    try {
+      html = window.marked.parse(raw, { gfm: true, breaks: true });
+      return markdownHtmlToFragment(html);
+    } catch (e) {
+      return fallback();
+    }
+  }
+
+  // 历史消息 Markdown 缓存：切换会话/重绘时同一段内容不再重复 marked + DOMPurify 解析。
+  // 流式阶段文本不断增长，不写入缓存，避免用半成品把缓存撑满。
+  const mdCache = new Map();
+  const MD_CACHE_MAX = 160;
+  function renderMarkdownCached(text) {
+    const raw = String(text == null ? '' : text);
+    if (raw.length > 200000) return renderMarkdown(raw);
+    const hit = mdCache.get(raw);
+    if (hit !== undefined) return hit;
+    const html = renderMarkdown(raw);
+    mdCache.set(raw, html);
+    if (mdCache.size > MD_CACHE_MAX) mdCache.delete(mdCache.keys().next().value);
+    return html;
+  }
+
   // 流式阶段自动补上未闭合的代码围栏，避免代码块一直吞到流末尾、下一段再突然跳出来。
   function closeOpenCodeFence(text) {
     const lineRe = /^ {0,3}(`{3,}|~{3,})(.*)$/;
@@ -1037,10 +1158,8 @@
   // 流式阶段按顶层节点做最小替换：只重画末尾发生变化的那一块，
   // 避免每个增量都整段重建 innerHTML 造成代码块/表格闪烁与滚动跳动。
   function patchStreamingMarkdown(box, text) {
-    const html = renderMarkdown(closeOpenCodeFence(text));
-    const tmp = document.createElement('div');
-    tmp.innerHTML = html;
-    const nextNodes = Array.from(tmp.childNodes);
+    const frag = renderMarkdownFragment(closeOpenCodeFence(text));
+    const nextNodes = Array.from(frag.childNodes);
     let cursor = null;
     const curAll = Array.from(box.childNodes);
     for (let i = 0; i < curAll.length; i++) {
@@ -1118,8 +1237,8 @@
     clearPendingAttachments();
     state.currentId = id;
     state.visibleCount = RENDER_PAGE_MSGS;
-    saveSessions();
-    renderSessions();
+    // 切换会话本身没有改动任何会话数据，不需要写盘；只切一下侧栏选中态
+    updateActiveSessionItem();
     renderChat();
     updateSendBtn();
     closeMobileSidebar();
@@ -1187,6 +1306,7 @@
     list.forEach((s) => {
       const el = document.createElement('div');
       el.className = 'session-item' + (s.id === state.currentId ? ' active' : '');
+      el.dataset.id = s.id;
       const title = sessionTitle(s);
       el.innerHTML = '<span class="ttl"></span>' +
         '<button type="button" class="ren" title="重命名">' + icon('edit') + '</button>' +
@@ -1206,6 +1326,15 @@
       };
       box.appendChild(el);
     });
+  }
+  // 切换会话只更新选中态，不重建整个侧栏 DOM（会话多时切换更跟手）
+  function updateActiveSessionItem() {
+    const box = $('session-list');
+    if (!box) return;
+    const items = box.querySelectorAll('.session-item');
+    for (let i = 0; i < items.length; i++) {
+      items[i].classList.toggle('active', items[i].dataset.id === state.currentId);
+    }
   }
   // 删除会话并处理当前选中的会话：优先选中剩下的最近会话，没有就新建一个
   function deleteSessionById(id) {
@@ -1568,7 +1697,7 @@
     bubble.className = 'bubble' + (streaming ? ' streaming' : '');
     if (role === 'assistant') {
       bubble.innerHTML = content
-        ? renderMarkdown(content)
+        ? renderMarkdownCached(content)
         : (thinkingText ? '<span class="think-only-note">（仅返回了思考过程，未生成正文）</span>' : '');
     } else {
       const atts = sanitizeAttachments(attachments);
@@ -1928,36 +2057,46 @@
     reader.readAsText(file, 'utf-8');
   }
   const SCROLL_NEAR_PX = 56;
-  function updateScrollCtl() {
+  let scrollBtnHidden = true;   // 与 index.html 初始 class="hidden" 保持一致，避免无谓的 classList 写入
+  function setScrollBottomHidden(hidden) {
+    if (scrollBtnHidden === hidden) return;
+    scrollBtnHidden = hidden;
     const btn = $('scroll-bottom');
-    if (!btn) return;
+    if (btn) btn.classList.toggle('hidden', hidden);
+  }
+  function updateScrollCtl(dist) {
     const c = $('chat');
     const inner = $('chat-inner');
     if (!c || !inner) return;
-    const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
+    if (typeof dist !== 'number') dist = c.scrollHeight - c.scrollTop - c.clientHeight;
     const hasContent = inner.children.length > 0;
-    btn.classList.toggle('hidden', !(hasContent && dist > SCROLL_NEAR_PX));
+    setScrollBottomHidden(!(hasContent && dist > SCROLL_NEAR_PX));
   }
   // force=true：强制回到底部并恢复跟随；force=false/缺省：只有原本在跟随才滚到底
+  // 注意：不要在这里每帧调用 updateScrollCtl() 再读一次布局；到底后按钮一定是隐藏的。
+  let lastScrollCtlCheck = 0;
   function scrollBottom(force) {
+    if (force === true) state.followBottom = true;
     const c = $('chat');
     if (!c) return;
-    if (force === true) state.followBottom = true;
     if (state.followBottom) {
-      // 临时关掉 CSS 的 smooth，避免流式输出时滚动明显滞后
-      const prev = c.style.scrollBehavior;
-      c.style.scrollBehavior = 'auto';
       c.scrollTop = c.scrollHeight;
-      c.style.scrollBehavior = prev;
+      setScrollBottomHidden(true);
+      return;
     }
-    updateScrollCtl();
+    // 用户已经往上滚、流式仍在增长时，低频刷新「回到底部」按钮即可，不必每帧强制布局
+    const now = performance.now();
+    if (now - lastScrollCtlCheck >= 250) {
+      lastScrollCtlCheck = now;
+      updateScrollCtl();
+    }
   }
   function onChatScroll() {
     const c = $('chat');
     if (!c) return;
     const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
     state.followBottom = dist <= SCROLL_NEAR_PX;
-    updateScrollCtl();
+    updateScrollCtl(dist);
   }
   function buildSummaryBlock(s) {
     const details = document.createElement('details');
@@ -2214,7 +2353,8 @@
     const limit = Number.isFinite(state.visibleCount) ? Math.max(1, Math.floor(state.visibleCount)) : total;
     const shown = Math.min(total, limit);
     const start = total - shown;
-    if (start > 0) box.appendChild(buildHistoryBar(total, shown, start));
+    const frag = document.createDocumentFragment();
+    if (start > 0) frag.appendChild(buildHistoryBar(total, shown, start));
     indexed.slice(start).forEach(({ m, i }) => {
       const { wrap } = mkMsg(m.role, m.content, false, i, m.thinking || '', m.attachments || [], m.thinkingSeconds);
       if (m.usage) renderUsageLine(wrap, m.usage);
@@ -2224,8 +2364,9 @@
       }
       // 上次是被中断/空响应收尾的：重启或重绘后仍然能点「继续」接着写
       if (m.role === 'assistant' && m.interrupted && wrap._addContinue) wrap._addContinue(i);
-      box.appendChild(wrap);
+      frag.appendChild(wrap);
     });
+    box.appendChild(frag);
     updateCompactButton();
     updateSessionUsage();
     updateCtxEst();
@@ -2591,6 +2732,9 @@
       + (u.anyEst ? '（含按字数估算的部分）' : '（全部是服务商返回的真实值）');
   }
   // 输入区右下角：只显示“上下文已用百分比”，精确 token 放在悬停提示里
+  // 上下文估算缓存：长会话里每次按键都遍历所有消息估 token 会让输入发涩；
+  // 用「会话 id + 更新时间 + 消息规模」轻量签名缓存基线，输入期间只重算当前输入框那点文字。
+  let ctxBaseCache = { sid: null, sig: '', base: 0 };
   function updateCtxEst() {
     const el = $('ctx-est');
     if (!el) return;
@@ -2601,7 +2745,29 @@
     // 基线按会话分开存：切到别的会话/新建对话时不会沿用上一个会话的输入 token
     let base = state.currentId ? Number(state.promptBaselines[state.currentId]) || 0 : 0;
     if (!base && s) {
-      base = Math.round((estimateTokens(systemPrompt()) + s.messages.reduce((n, m) => n + estimateMessageTokens(m), 0)) * ratio);
+      let scale = 0;
+      for (let i = 0; i < s.messages.length; i++) {
+        const m = s.messages[i];
+        if (!m) continue;
+        if (typeof m.content === 'string') scale += m.content.length;
+        else if (Array.isArray(m.content)) scale += m.content.length;
+        if (m.thinking) scale += m.thinking.length;
+        if (Array.isArray(m.attachments)) {
+          for (let j = 0; j < m.attachments.length; j++) {
+            const a = m.attachments[j];
+            scale += 1 + (a && typeof a.text === 'string' ? a.text.length : 0);
+          }
+        }
+      }
+      const sig = String(state.currentId) + '|' + sessionActivity(s) + '|' + s.messages.length + '|' + scale
+        + '|' + (s.contextSummary ? ((s.contextSummaryCount || 0) + ':' + s.contextSummary.length) : '0')
+        + '|' + systemPrompt().length + '|' + ratio;
+      if (ctxBaseCache.sid === state.currentId && ctxBaseCache.sig === sig) {
+        base = ctxBaseCache.base;
+      } else {
+        base = Math.round((estimateTokens(systemPrompt()) + s.messages.reduce((n, m) => n + estimateMessageTokens(m), 0)) * ratio);
+        ctxBaseCache = { sid: state.currentId, sig, base };
+      }
     }
     const total = Math.round(base) + Math.round(estimateTokens(input) * ratio);
     if (!s || (!s.messages.length && !input.trim())) {
@@ -2763,6 +2929,8 @@
     const used = { input: 0, output: 0 };
     let lastPaint = 0;
     let lastPaintedRaw = null;
+    let paintCost = 0;       // 上次 markdown 重绘耗时，用来自适应限流，避免长文占满主线程
+    let lastThinkPaint = 0;  // 思考内容同样限流：折叠时看不到，不需要每个 token 都重写 DOM
     let finishReason = '';
     let truncated = false;
     // 思考区：默认只显示“正在思考…”一行，用户点开才看过程；结束后折叠为“已完成思考 · N 秒”
@@ -2778,12 +2946,18 @@
       const time = t.querySelector('.think-time');
       if (time) time.textContent = thinkSeconds ? thinkSeconds + ' 秒' : '';
     };
-    const paintThink = () => {
+    const paintThink = (force) => {
       const t = aiWrap._think;
       if (!t) return;
-      t.querySelector('.think-content').textContent = reasoning;
+      const now = performance.now();
+      if (!force && now - lastThinkPaint < 80) return;
+      const content = t.querySelector('.think-content');
+      if (!content) return;
+      content.textContent = reasoning;
+      lastThinkPaint = performance.now();
     };
     const settleThink = (collapse, doneLabel) => {
+      if (reasoning) paintThink(true);
       finishThink(doneLabel);
       const t = aiWrap._think;
       if (!t) return;
@@ -2821,7 +2995,7 @@
 
     // 统一的"停止/超时"收尾（fetch 的 AbortError 与代理的停止标志共用）
     const finishStopped = () => {
-      if (reasoning) paintThink();
+      if (reasoning) paintThink(true);
       settleThink(true, '思考已停止');
       const reason = flags.manualStop ? 'manual' : (flags.timedOut ? 'timeout' : 'manual');
       const tail = reason === 'timeout'
@@ -2873,23 +3047,30 @@
           aiWrap._think = details;
           aiWrap.insertBefore(details, aiBubble);
         }
-        paintThink();
+        paintThink(false);
       }
       if (delta.text) {
         // 正文开始输出：思考动画结束；若用户没手动动过思考区，则自动收起，让正文成为焦点
         if (!reply && reasoning && aiWrap._think) settleThink(true);
         reply += delta.text;
-        const rawNow = stripMemTags(prefix + reply);
-        aiWrap._rawText = rawNow;
         const now = performance.now();
-        // 长回复时整段重渲染 markdown 是 O(n²)，高频刷新会明显吃 CPU、拖动滚动条也发涩，
-        // 所以按长度放宽刷新间隔：短文 16ms（跟手），长文 120ms（够顺滑又不烧 CPU）。
-        const paintGap = rawNow.length > 4000 ? 120 : 16;
-        if (rawNow !== lastPaintedRaw && now - lastPaint > paintGap) {
-          patchStreamingMarkdown(aiBubble, rawNow);
-          lastPaintedRaw = rawNow;
-          scrollBottom(false);
-          lastPaint = now;
+        const contentLen = prefix.length + reply.length;
+        // 长回复整段重渲染 markdown 是 O(n²)：按长度设置基础刷新间隔，
+        // 再根据上一次实际渲染耗时自适应放大（最多 220ms），把主线程留给输入和滚动。
+        // 关键优化：没到刷新点时不再对累计全文调用 stripMemTags（旧实现每个 token 都扫全文）。
+        const baseGap = contentLen > 16000 ? 100 : (contentLen > 4000 ? 50 : 16);
+        const paintGap = Math.min(220, Math.max(baseGap, paintCost * 3));
+        if (now - lastPaint >= paintGap) {
+          const rawNow = stripMemTags(prefix + reply);
+          if (rawNow !== lastPaintedRaw) {
+            const t0 = performance.now();
+            patchStreamingMarkdown(aiBubble, rawNow);
+            paintCost = performance.now() - t0;
+            lastPaintedRaw = rawNow;
+            aiWrap._rawText = rawNow;
+            scrollBottom(false);
+            lastPaint = performance.now();
+          }
         }
       }
     };
@@ -2910,7 +3091,7 @@
     const flushSSE = () => {
       if (buf.trim()) processLine(buf);
       buf = '';
-      if (reasoning) paintThink();
+      if (reasoning) paintThink(true);
     };
 
     // —— 自动重试 ——
@@ -3031,7 +3212,7 @@
       }
       // 代理模式下 abort 不会中断后端，但停止标志已置位——按停止收尾，行为与 fetch 一致
       if (flags.manualStop || flags.timedOut) return finishStopped();
-      if (reasoning) paintThink();
+      if (reasoning) paintThink(true);
       settleThink(true);
       const shownText = stripMemTags(prefix + reply);
       const cutByLimit = truncated || finishReason === 'length';
@@ -3061,7 +3242,7 @@
         thinkingSeconds: thinkSeconds,
       };
     } catch (e) {
-      if (reasoning) paintThink();
+      if (reasoning) paintThink(true);
       settleThink(true, '思考已停止');
       if (e.name === 'AbortError' || flags.manualStop || flags.timedOut) {
         return finishStopped();
@@ -3584,10 +3765,23 @@
   }
 
   // ---------- 输入框自适应 ----------
+  let composerRaf = 0;
+  let lastComposerPx = -1;
+  // 输入事件只排一帧：一帧内多次 IME/粘贴/键盘输入合并成一次布局读取，避免每按一个字都强制重排
+  function scheduleComposerUpdate() {
+    if (composerRaf) return;
+    composerRaf = requestAnimationFrame(() => {
+      composerRaf = 0;
+      autoResizeInput();
+      updateCtxEst();
+    });
+  }
   function autoResizeInput() {
     const el = $('input');
+    if (!el) return;
     el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 160) + 'px';
+    const next = Math.min(el.scrollHeight, 160) + 'px';
+    if (el.style.height !== next) el.style.height = next;
     syncComposerHeight();
   }
   // 把输入区实际高度写给 CSS，供「回到底部」按钮悬浮在输入区上方
@@ -3595,7 +3789,10 @@
     const comp = $('composer');
     const main = $('main');
     if (!comp || !main) return;
-    main.style.setProperty('--composer-h', comp.offsetHeight + 'px');
+    const h = comp.offsetHeight;
+    if (h === lastComposerPx) return;
+    lastComposerPx = h;
+    main.style.setProperty('--composer-h', h + 'px');
   }
 
 // ---------- 设置弹窗（顶部标签页：模型 / 对话 / 外观） ----------
@@ -4508,7 +4705,7 @@
   function bind() {
     const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
     $('send-btn').onclick = () => { if (state.generating) stopGeneration(); else sendMessage(); };
-    $('input').addEventListener('input', () => { autoResizeInput(); updateCtxEst(); });
+    $('input').addEventListener('input', scheduleComposerUpdate);
     $('input').addEventListener('keydown', (e) => {
       // 中文/日文输入法选词时按 Enter 只是上屏，不能当成发送
       if (e.isComposing || e.keyCode === 229) return;
