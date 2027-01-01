@@ -173,9 +173,9 @@ if (-not (Test-Path -LiteralPath $exePath)) { Fail "未找到编译产物：$exe
 
 # ---------------- 4b. 编译命令行版（CLI） ----------------
 Step '编译命令行版'
-& $cargo build --release --manifest-path (Join-Path $StageSrc 'Cargo.toml') -p jianlian-cli --target x86_64-pc-windows-gnu
+& $cargo build --release --manifest-path (Join-Path $StageSrc 'Cargo.toml') -p jianliao-cli --target x86_64-pc-windows-gnu
 if ($LASTEXITCODE -ne 0) { Fail 'CLI release 编译失败' }
-$cliExePath = Join-Path $relDir 'jianlian-cli.exe'
+$cliExePath = Join-Path $relDir 'jianliao.exe'
 if (-not (Test-Path -LiteralPath $cliExePath)) { Fail "未找到 CLI 编译产物：$cliExePath" }
 
 # ---------------- 5. 整理绿色版 ----------------

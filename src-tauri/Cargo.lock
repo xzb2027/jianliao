@@ -1856,7 +1856,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "jianlian-cli"
+name = "jianliao-cli"
 version = "2027.1.2"
 dependencies = [
  "clap",

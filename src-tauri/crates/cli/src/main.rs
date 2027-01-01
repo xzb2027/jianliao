@@ -1,4 +1,4 @@
-// 简聊 CLI（jianlian-cli）：与桌面端共用模型配置（config.json）与 DPAPI 密钥（keys.json）。
+// 简聊 CLI（jianliao）：与桌面端共用模型配置（config.json）与 DPAPI 密钥（keys.json）。
 // 子命令：ask / chat / models / config [show|set-key]。
 // 退出码：0 成功；1 一般错误；2 参数/配置错误；3 未配置密钥；4 网络/HTTP 错误；130 用户取消。
 
@@ -22,10 +22,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "jianlian-cli",
+    name = "jianliao",
     version,
     about = "简聊 CLI —— 与桌面端共用模型、配置与 DPAPI 密钥",
-    long_about = "简聊命令行版：直接复用桌面端已配置的模型（含自定义模型）与 DPAPI 加密保存的 API Key。\n\n常用：\n  jianlian-cli ask \"用一句话介绍简聊\"\n  jianlian-cli chat\n  jianlian-cli models\n  jianlian-cli config\n  jianlian-cli config set-key custom:xxxx"
+    long_about = "简聊命令行版：直接复用桌面端已配置的模型（含自定义模型）与 DPAPI 加密保存的 API Key。\n\n常用：\n  jianliao ask \"用一句话介绍简聊\"\n  jianliao chat\n  jianliao models\n  jianliao config\n  jianliao config set-key custom:xxxx"
 )]
 struct Cli {
     /// 覆盖数据目录（默认：含 keys.json/config.json 的用户级目录 %APPDATA%\\jianlian）
@@ -406,15 +406,15 @@ fn resolve_api_key(provider_id: &str) -> Result<String, CoreError> {
     match keys::key_get(provider_id) {
         Ok(k) if !k.trim().is_empty() => Ok(k),
         Ok(_) => Err(CoreError::Key(format!(
-            "提供商「{}」保存的 API Key 为空。请重新保存：jianlian-cli config set-key {}",
+            "提供商「{}」保存的 API Key 为空。请重新保存：jianliao config set-key {}",
             provider_id, provider_id
         ))),
         Err(e) if e == "not found" => Err(CoreError::Key(format!(
-            "未找到提供商「{}」的 API Key。请先在桌面端设置里填写，或运行：jianlian-cli config set-key {}",
+            "未找到提供商「{}」的 API Key。请先在桌面端设置里填写，或运行：jianliao config set-key {}",
             provider_id, provider_id
         ))),
         Err(e) => Err(CoreError::Key(format!(
-            "读取 API Key 失败（{}）。请重新保存：jianlian-cli config set-key {}",
+            "读取 API Key 失败（{}）。请重新保存：jianliao config set-key {}",
             e, provider_id
         ))),
     }
@@ -780,7 +780,7 @@ async fn cmd_ask(args: AskArgs) -> i32 {
     }
     if question.trim().is_empty() {
         let e = CoreError::Config(
-            "请提供问题文本，例如：jianlian-cli ask \"用一句话介绍简聊\"；或通过管道传入".into(),
+            "请提供问题文本，例如：jianliao ask \"用一句话介绍简聊\"；或通过管道传入".into(),
         );
         report_error(&e, &style, args.json, !args.no_stream);
         return exit_code_for(&e);
